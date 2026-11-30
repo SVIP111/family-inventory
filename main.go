@@ -34,7 +34,7 @@ import (
 var webFS embed.FS
 
 // Version 是系统版本号，打包镜像与页面展示均以此为准。
-const Version = "1.0.4"
+const Version = "1.0.5"
 
 const maxUploadBytes = 10 << 20 // 10 MB
 const thumbMaxSide = 480       // 缩略图最长边
@@ -752,6 +752,34 @@ func (s *server) deleteItem(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
+// batchEditItems 批量修改所选物品的位置与标签。
+func (s *server) batchEditItems(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		IDs          []string `json:"ids"`
+		MoveLocation bool     `json:"moveLocation"`
+		LocationID   string   `json:"locationId"`
+		LocationName string   `json:"locationName"`
+		TagsMode     string   `json:"tagsMode"`
+		Tags         []string `json:"tags"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+		return
+	}
+	n, err := s.store.BatchEditItems(body.IDs, BatchEdit{
+		MoveLocation: body.MoveLocation,
+		LocationID:   body.LocationID,
+		LocationName: body.LocationName,
+		TagsMode:     body.TagsMode,
+		Tags:         body.Tags,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "items": n})
+}
+
 func (s *server) serveUpload(w http.ResponseWriter, r *http.Request) {
 	name := filepath.Base(r.PathValue("file"))
 	if name == "" || name == "." {
@@ -824,6 +852,7 @@ func main() {
 	mux.HandleFunc("GET /api/items", s.listItems)
 	mux.HandleFunc("GET /api/items/{id}", s.getItem)
 	mux.HandleFunc("POST /api/items", s.createItem)
+	mux.HandleFunc("POST /api/items/batch", s.batchEditItems)
 	mux.HandleFunc("POST /api/items/import", s.importItems)
 	mux.HandleFunc("PUT /api/items/{id}", s.updateItem)
 	mux.HandleFunc("DELETE /api/items/{id}", s.deleteItem)

@@ -71,6 +71,8 @@
     <label class="bulk-select-all"><input type="checkbox" id="bulk-select-all" /> 全选</label>
     <span class="bulk-count" id="bulk-count">已选 0 件</span>
     <span class="bulk-spacer"></span>
+    <button type="button" class="btn ghost" id="btn-bulk-location">📍 修改位置</button>
+    <button type="button" class="btn ghost" id="btn-bulk-tags">🏷️ 修改标签</button>
     <button type="button" class="btn ghost" id="btn-print-qr">▦ 导出所选二维码</button>
     <button type="button" class="btn danger-ghost" id="btn-bulk-delete">删除所选</button>
     <button type="button" class="btn ghost" id="btn-exit-select">退出批量</button>
@@ -207,6 +209,42 @@
       </div>
       <div class="modal-foot">
         <button type="button" class="btn ghost" data-close="tag-modal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 批量修改弹窗（位置 / 标签） -->
+  <div id="bulk-edit-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h2>批量修改</h2>
+        <button class="close" data-close="bulk-edit-modal" type="button">×</button>
+      </div>
+      <div class="tag-body">
+        <p class="scan-hint" id="bulk-edit-hint">已选 0 件</p>
+        <label class="field">
+          <span>移动到位置（留空表示不改）</span>
+          <input id="bulk-loc" type="text" list="location-options" autocomplete="off" placeholder="选择已有位置，或输入新路径，如 主卧/衣柜上层" />
+          <input type="hidden" id="bulk-loc-id" />
+        </label>
+        <label class="field">
+          <span>标签操作</span>
+          <select id="bulk-tag-mode">
+            <option value="">不修改标签</option>
+            <option value="add">添加标签</option>
+            <option value="remove">移除标签</option>
+            <option value="set">替换为这些标签（留空则清空）</option>
+          </select>
+        </label>
+        <div class="field hidden" id="bulk-tag-field">
+          <span>选择或输入标签（可多选）</span>
+          <div id="bulk-tag-chips" class="tag-chip-wrap"></div>
+          <input id="bulk-tag-input" type="text" autocomplete="off" placeholder="输入新标签后回车添加" />
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn ghost" data-close="bulk-edit-modal">取消</button>
+        <button type="button" class="btn primary" id="bulk-edit-apply">应用</button>
       </div>
     </div>
   </div>

@@ -1249,8 +1249,133 @@ func (s *Store) DeleteItem(id string) (Item, error) {
 	return old, nil
 }
 
-// ---------- 账号 ----------
+// BatchEdit 描述一次批量修改：是否改位置 + 标签操作方式（空表示不改标签）。
+type BatchEdit struct {
+	MoveLocation bool
+	LocationID   string
+	LocationName string
+	TagsMode     string // add / remove / set
+	Tags         []string
+}
 
+// BatchEditItems 批量修改所选物品的位置与标签，返回实际更新的物品数。
+// 位置按 ID 或完整路径解析（路径不存在会自动逐级创建）；标签支持添加 / 移除 / 替换为（替换为空即清空标签）。
+func (s *Store) BatchEditItems(ids []string, e BatchEdit) (int, error) {
+	ids = normalizeIDs(ids)
+	if len(ids) == 0 {
+		return 0, fmt.Errorf("未选择任何物品")
+	}
+	mode := strings.ToLower(strings.TrimSpace(e.TagsMode))
+	switch mode {
+	case "", "add", "remove", "set":
+	default:
+		return 0, fmt.Errorf("标签操作仅支持添加 / 移除 / 替换")
+	}
+	newTags := normalizeTags(strings.Join(e.Tags, ","))
+	if mode != "" && mode != "set" && len(newTags) == 0 {
+		return 0, fmt.Errorf("请选择要处理的标签")
+	}
+	var loc Location
+	locPath := ""
+	if e.MoveLocation {
+		l, err := s.resolveLocation(e.LocationID, e.LocationName)
+		if err != nil {
+			return 0, err
+		}
+		loc = l
+		locPath = strings.ToLower(s.pathOf(loc.ID))
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	updated := 0
+	for _, id := range ids {
+		var name, desc, locID, locName, barcode, raw, curPath, imageFile, thumbFile, createdAt, updatedAt string
+		var qty int
+		err := tx.QueryRow(`SELECT name,description,location_id,location_name,quantity,barcode,tags,loc_path,image_file,thumb_file,created_at,updated_at FROM items WHERE id=?`, id).
+			Scan(&name, &desc, &locID, &locName, &qty, &barcode, &raw, &curPath, &imageFile, &thumbFile, &createdAt, &updatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			tx.Rollback()
+			return updated, err
+		}
+		it := Item{
+			ID: id, Name: name, Description: desc, LocationID: locID, LocationName: locName,
+			Quantity: qty, Barcode: barcode, Tags: decodeTags(raw), ImageFile: imageFile, ThumbFile: thumbFile,
+			CreatedAt: createdAt,
+		}
+		if e.MoveLocation {
+			it.LocationID = loc.ID
+			it.LocationName = loc.Name
+			curPath = locPath
+		}
+		switch mode {
+		case "add":
+			it.Tags = dedupeTagsFold(append(it.Tags, newTags...))
+		case "remove":
+			drop := map[string]bool{}
+			for _, t := range newTags {
+				drop[strings.ToLower(t)] = true
+			}
+			kept := make([]string, 0, len(it.Tags))
+			for _, t := range it.Tags {
+				if !drop[strings.ToLower(t)] {
+					kept = append(kept, t)
+				}
+			}
+			it.Tags = kept
+		case "set":
+			it.Tags = dedupeTagsFold(newTags)
+		}
+		ts := now()
+		if _, err := tx.Exec(`UPDATE items SET location_id=?,location_name=?,tags=?,tags_key=?,loc_path=?,search_text=?,updated_at=? WHERE id=?`,
+			it.LocationID, it.LocationName, encodeTags(it.Tags), tagsKey(it.Tags), curPath, searchText(it, curPath), ts, id); err != nil {
+			tx.Rollback()
+			return updated, err
+		}
+		updated++
+	}
+	if err := tx.Commit(); err != nil {
+		return updated, err
+	}
+	return updated, nil
+}
+
+// dedupeTagsFold 忽略大小写去重，保留先出现的写法。
+func dedupeTagsFold(tags []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(tags))
+	for _, t := range tags {
+		k := strings.ToLower(strings.TrimSpace(t))
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, strings.TrimSpace(t))
+	}
+	return out
+}
+
+// normalizeIDs 去掉空值与重复的 ID，保持顺序。
+func normalizeIDs(ids []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+// ---------- 账号 ----------
 // UserCount 返回已注册账号数量。
 func (s *Store) UserCount() int {
 	var n int

@@ -844,6 +844,106 @@ $("btn-bulk-delete").addEventListener("click", async () => {
   await refreshAll();
 });
 
+// ---------- 批量修改位置 / 标签 ----------
+
+let bulkTags = new Set();
+
+function renderBulkTagChips() {
+  const wrap = $("bulk-tag-chips");
+  const names = dedupeTags([...state.tags, ...bulkTags]);
+  if (!names.length) {
+    wrap.innerHTML = `<span class="tm-empty">还没有既有标签，可在下方输入框新建</span>`;
+    return;
+  }
+  wrap.innerHTML = names.map((t) => {
+    const active = [...bulkTags].some((x) => x.toLowerCase() === t.toLowerCase());
+    return `<button type="button" class="tag-chip${active ? " active" : ""}" data-bulk-tag="${esc(t)}">${esc(t)}</button>`;
+  }).join("");
+}
+
+function openBulkEdit(focus) {
+  if (!state.selected.size) { toast("请先勾选要修改的物品", true); return; }
+  $("bulk-edit-hint").textContent = `已选 ${state.selected.size} 件`;
+  $("bulk-loc").value = "";
+  $("bulk-loc-id").value = "";
+  $("bulk-tag-input").value = "";
+  bulkTags = new Set();
+  $("bulk-tag-mode").value = focus === "tags" ? "add" : "";
+  $("bulk-tag-field").classList.toggle("hidden", focus !== "tags");
+  renderBulkTagChips();
+  openModal("bulk-edit-modal");
+  if (focus === "tags") $("bulk-tag-input").focus();
+  else $("bulk-loc").focus();
+}
+
+$("btn-bulk-location").addEventListener("click", () => openBulkEdit("location"));
+$("btn-bulk-tags").addEventListener("click", () => openBulkEdit("tags"));
+bindLocationInput("bulk-loc", "bulk-loc-id");
+
+$("bulk-tag-mode").addEventListener("change", (e) => {
+  $("bulk-tag-field").classList.toggle("hidden", !e.target.value);
+});
+
+$("bulk-tag-chips").addEventListener("click", (e) => {
+  const chip = e.target.closest("[data-bulk-tag]");
+  if (!chip) return;
+  const name = chip.dataset.bulkTag;
+  const key = name.toLowerCase();
+  const hit = [...bulkTags].find((t) => t.toLowerCase() === key);
+  if (hit !== undefined) {
+    bulkTags = new Set([...bulkTags].filter((t) => t.toLowerCase() !== key));
+  } else {
+    bulkTags.add(name);
+  }
+  renderBulkTagChips();
+});
+
+$("bulk-tag-input").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" && e.key !== ",") return;
+  e.preventDefault();
+  const typed = splitTags($("bulk-tag-input").value);
+  if (typed.length) {
+    bulkTags = new Set(dedupeTags([...bulkTags, ...typed]));
+    $("bulk-tag-input").value = "";
+    renderBulkTagChips();
+  }
+});
+
+$("bulk-edit-apply").addEventListener("click", async () => {
+  const ids = [...state.selected];
+  const locName = $("bulk-loc").value.trim();
+  const locId = $("bulk-loc-id").value;
+  const mode = $("bulk-tag-mode").value;
+  if (!locName && !mode) { toast("请先选择要修改的位置或标签操作", true); return; }
+  const tags = mode ? [...bulkTags] : [];
+  if (mode === "add" || mode === "remove") {
+    if (!tags.length) { toast("请选择要" + (mode === "add" ? "添加" : "移除") + "的标签", true); return; }
+  }
+  try {
+    const res = await api("POST", "/api/items/batch", {
+      ids,
+      moveLocation: !!locName,
+      locationId: locId,
+      locationName: locName,
+      tagsMode: mode,
+      tags,
+    });
+    closeModal("bulk-edit-modal");
+    const parts = [];
+    if (locName) parts.push(`位置→${locName}`);
+    if (mode === "add") parts.push(`新增标签「${tags.join("、")}」`);
+    if (mode === "remove") parts.push(`移除标签「${tags.join("、")}」`);
+    if (mode === "set") parts.push(tags.length ? `标签替换为「${tags.join("、")}」` : "清空标签");
+    toast(`已修改 ${res.items} 件物品${parts.length ? "：" + parts.join("，") : ""}`);
+    state.selected.clear();
+    setSelectMode(false);
+    await refreshAll();
+    renderGallery();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
 // 登录 / 注册提交
 $("auth-form").addEventListener("submit", async (e) => {
   e.preventDefault();

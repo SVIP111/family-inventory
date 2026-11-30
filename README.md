@@ -2,7 +2,7 @@
 
 一个自托管的家庭物品 / 位置台账工具：Go 静态后端 + 内嵌原生 HTML/JS 前端，单容器部署，数据以 SQLite 单文件数据库 + 图片文件持久化，适合家庭内网使用。
 
-**当前版本：v1.0.4**（用户菜单「关于」弹窗内查看版本号）。
+**当前版本：v1.0.5**（用户菜单「关于」弹窗内查看版本号）。
 
 ## 功能特性
 
@@ -15,7 +15,7 @@
 - **标签管理**：在用户菜单中打开标签列表（含各标签件数与「未使用」标记），支持新增、重命名、删除。新增的标签会保留在列表与录入表单的快捷选项里；重命名会同步更新到所有使用该标签的物品，与既有标签同名时自动合并去重；删除会从所有物品上摘掉该标签（物品本身不受影响）。新增 / 编辑物品时可点击既有标签快速选中，也可输入新标签。
 - **仪表盘**：独立汇总页面，含按位置、按标签两组环形饼图，以及各位置件数、物品数量 Top 10 两组横向柱状图；图例 / 柱条点击返回列表，仅按该维度筛选，同时清除另一维度条件与关键字搜索词（不与既有条件组合），再次点击同一项可取消该维度。
 - **批量导入**：上传 UTF-8 CSV（名称、位置、标签、条码、数量、备注），位置路径不存在时自动逐级创建；返回成功 / 失败明细。
-- **批量删除**：选择模式下勾选多个物品一次性删除。
+- **批量操作**：选择模式下勾选多个物品，可一次性**修改位置**（挪到同一位置，填完整路径不存在会自动创建）、**修改标签**（添加 / 移除 / 替换为 / 清空，可点选既有标签或直接输入）、**导出所选二维码**、**删除所选**。
 - **二维码标签**：物品 / 位置均可生成专属二维码；可批量排版打印标签页（浏览器打印或另存 PDF），也可单独下载 PNG。
 - **位置布局图**：每个位置可上传平面 / 布局照片，主页按位置筛选后可查看。
 - **扫码录入 / 扫码搜索**：调用浏览器原生 BarcodeDetector 识别条码 / 二维码（摄像头需 HTTPS 或 localhost 环境）。
@@ -70,10 +70,10 @@ INV_DATA=./data PORT=8080 ./inventory
 推送 `v*` 标签后 GitHub Actions 会自动构建 `linux/amd64` 与 `linux/arm64` 两套镜像：
 
 ```bash
-docker pull ghcr.io/svip111/family-inventory:1.0.4
+docker pull ghcr.io/svip111/family-inventory:1.0.5
 docker run -d --name family-inventory --restart unless-stopped \
   -p 8080:8080 -v /share/Container/family-inventory/data:/data \
-  ghcr.io/svip111/family-inventory:1.0.4
+  ghcr.io/svip111/family-inventory:1.0.5
 ```
 
 > 国内网络拉 `ghcr.io` 若缓慢，可在 NAS 上配置镜像加速，或改用下方离线镜像包导入。
@@ -81,13 +81,13 @@ docker run -d --name family-inventory --restart unless-stopped \
 ### 方式二：本地导入离线镜像包
 
 ```bash
-docker load -i family-inventory-1.0.4-amd64.tar
+docker load -i family-inventory-1.0.5-amd64.tar
 docker run -d \
   --name family-inventory \
   --restart unless-stopped \
   -p 8080:8080 \
   -v /share/Container/family-inventory/data:/data \
-  family-inventory:1.0.4
+  family-inventory:1.0.5
 ```
 
 或使用随附的 `docker-compose.yml`：
@@ -99,7 +99,7 @@ docker compose up -d
 ### 方式三：自行构建多架构镜像
 
 ```bash
-docker buildx build --platform linux/amd64,linux/arm64 -t family-inventory:1.0.4 --load .
+docker buildx build --platform linux/amd64,linux/arm64 -t family-inventory:1.0.5 --load .
 ```
 
 详细的 NAS 导入步骤、校验和与注意事项见 [`docs/部署说明.md`](docs/部署说明.md)。
