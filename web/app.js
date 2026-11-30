@@ -30,31 +30,27 @@ const $ = (id) => document.getElementById(id);
 
 const TOKEN_KEY = "fi_token";
 const USER_KEY = "fi_user";
-let authToken = localStorage.getItem(TOKEN_KEY) || "";
+// 会话由后端以 HttpOnly Cookie 下发并存入数据库，前端不再保存令牌（重启也不掉线）。
 let authUser = localStorage.getItem(USER_KEY) || "";
 // 当前鉴权模式：login | register
 let authMode = "login";
 
 function clearAuth() {
-  authToken = "";
   authUser = "";
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(USER_KEY);
 }
 
-function saveAuth(token, username) {
-  authToken = token;
-  authUser = username;
-  localStorage.setItem(TOKEN_KEY, token);
-  localStorage.setItem(USER_KEY, username);
+function saveAuth(username) {
+  authUser = username || "";
+  if (authUser) localStorage.setItem(USER_KEY, authUser);
 }
 
 // ---------- 通用请求 ----------
 
 async function api(method, url, body, isForm) {
-  const opts = { method };
+  const opts = { method, credentials: "same-origin" };
   const headers = {};
-  if (authToken) headers["Authorization"] = "Bearer " + authToken;
   if (body) {
     if (isForm) {
       opts.body = body;
@@ -130,7 +126,8 @@ async function bootAuth() {
   } catch (_) {
     status = { registered: true, authenticated: false };
   }
-  if (status.authenticated && authToken) {
+  if (status.authenticated) {
+    if (status.username) saveAuth(status.username);
     showApp();
     return true;
   }
@@ -362,7 +359,7 @@ function renderNode(loc, depth) {
     ? `<button type="button" class="tree-toggle" data-toggle="${esc(loc.id)}">${expanded ? "▾" : "▸"}</button>`
     : `<span class="tree-toggle tree-toggle-empty"></span>`;
   const thumb = loc.imageFile
-    ? `<img class="loc-thumb" src="/uploads/${esc(loc.imageFile)}" alt="布局图" data-preview-loc="${esc(loc.id)}" />`
+    ? `<img class="loc-thumb" src="${loc.thumbFile ? "/uploads/thumbs/" + esc(loc.thumbFile) : "/uploads/" + esc(loc.imageFile)}" alt="布局图" data-preview-loc="${esc(loc.id)}" />`
     : "";
   const kidsHtml = expanded ? kids.map((k) => renderNode(k, depth + 1)).join("") : "";
   return `
@@ -386,7 +383,11 @@ function renderNode(loc, depth) {
 
 // ---------- 物品卡片渲染 ----------
 
+// 列表卡片统一走缩略图（最长边 480px JPEG），详情弹窗才加载原图。
 function cardImage(item) {
+  if (item.thumbFile) {
+    return `<img class="card-img" src="/uploads/thumbs/${esc(item.thumbFile)}" alt="${esc(item.name)}" loading="lazy" />`;
+  }
   if (item.imageFile) {
     return `<img class="card-img" src="/uploads/${esc(item.imageFile)}" alt="${esc(item.name)}" loading="lazy" />`;
   }
@@ -849,7 +850,7 @@ $("auth-form").addEventListener("submit", async (e) => {
       ? { username, password, confirm: $("auth-confirm").value }
       : { username, password };
     const data = await api("POST", "/api/auth/" + authMode, body);
-    saveAuth(data.token, data.username);
+    saveAuth(data.username);
     showApp();
     await refreshAll();
     applyRouteParams();

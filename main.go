@@ -9,27 +9,35 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	"image/jpeg"
+	_ "image/png"
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	qrcode "github.com/skip2/go-qrcode"
+	"golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
 )
 
 //go:embed web
 var webFS embed.FS
 
 // Version 是系统版本号，打包镜像与页面展示均以此为准。
-const Version = "1.0.1"
+const Version = "1.0.2"
 
 const maxUploadBytes = 10 << 20 // 10 MB
+const thumbMaxSide = 480       // 缩略图最长边
 
 var allowedImageExt = map[string]string{
 	"image/jpeg": ".jpg",
@@ -39,9 +47,14 @@ var allowedImageExt = map[string]string{
 	"image/gif":  ".gif",
 }
 
+// 会话通过 HttpOnly Cookie 传递，登录态存数据库，重启容器不掉线。
+const (
+	sessionCookie = "fi_session"
+	sessionTTL    = 30 * 24 * time.Hour
+)
+
 type server struct {
-	store    *Store
-	sessions sync.Map // token -> username
+	store *Store
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -67,39 +80,73 @@ func (s *server) version(w http.ResponseWriter, r *http.Request) {
 
 // ---------- 账号 / 会话 ----------
 
-func (s *server) createSession(username string) string {
+func isHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func (s *server) setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isHTTPS(r),
+		MaxAge:   int(sessionTTL.Seconds()),
+	})
+}
+
+func (s *server) clearSessionCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	})
+}
+
+// createSession 生成随机令牌并写入数据库，同时下发 HttpOnly Cookie。
+func (s *server) createSession(w http.ResponseWriter, r *http.Request, username string) (string, error) {
 	b := make([]byte, 32)
 	_, _ = rand.Read(b)
 	token := hex.EncodeToString(b)
-	s.sessions.Store(token, username)
-	return token
+	if err := s.store.CreateSession(token, username, time.Now().Add(sessionTTL)); err != nil {
+		return "", err
+	}
+	s.setSessionCookie(w, r, token)
+	return token, nil
 }
 
-// sessionUser 从 Authorization: Bearer <token> 解析当前登录用户。
-func (s *server) sessionUser(r *http.Request) (string, bool) {
+// tokenFromRequest 优先读 HttpOnly Cookie，兼容 Authorization: Bearer（命令行/脚本调用）。
+func tokenFromRequest(r *http.Request) string {
+	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
+		return c.Value
+	}
 	auth := r.Header.Get("Authorization")
 	const prefix = "Bearer "
-	if !strings.HasPrefix(auth, prefix) {
-		return "", false
+	if strings.HasPrefix(auth, prefix) {
+		return strings.TrimSpace(auth[len(prefix):])
 	}
-	token := strings.TrimSpace(auth[len(prefix):])
-	if token == "" {
-		return "", false
-	}
-	v, ok := s.sessions.Load(token)
-	if !ok {
-		return "", false
-	}
-	name, _ := v.(string)
-	return name, true
+	return ""
+}
+
+// sessionUser 解析当前登录用户；会话存于数据库，服务重启后依然有效。
+func (s *server) sessionUser(r *http.Request) (string, bool) {
+	return s.store.SessionUser(tokenFromRequest(r))
 }
 
 // authStatus 返回是否已有账号、当前是否已登录。无需鉴权。
 func (s *server) authStatus(w http.ResponseWriter, r *http.Request) {
-	_, ok := s.sessionUser(r)
+	name, ok := s.sessionUser(r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"registered":    s.store.UserCount() > 0,
 		"authenticated": ok,
+		"username":      name,
 	})
 }
 
@@ -127,7 +174,11 @@ func (s *server) authRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	token := s.createSession(u.Username)
+	token, sessErr := s.createSession(w, r, u.Username)
+	if sessErr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "会话创建失败"})
+		return
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"token": token, "username": u.Username})
 }
 
@@ -146,17 +197,20 @@ func (s *server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 		return
 	}
-	token := s.createSession(u.Username)
+	token, sessErr := s.createSession(w, r, u.Username)
+	if sessErr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "会话创建失败"})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"token": token, "username": u.Username})
 }
 
-// authLogout 注销当前会话；token 缺失也返回成功。
+// authLogout 注销当前会话并清除 Cookie；令牌缺失也返回成功。
 func (s *server) authLogout(w http.ResponseWriter, r *http.Request) {
-	auth := r.Header.Get("Authorization")
-	const prefix = "Bearer "
-	if strings.HasPrefix(auth, prefix) {
-		s.sessions.Delete(strings.TrimSpace(auth[len(prefix):]))
+	if token := tokenFromRequest(r); token != "" {
+		s.store.DeleteSession(token)
 	}
+	s.clearSessionCookie(w)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -254,15 +308,15 @@ func (s *server) uploadLocationImage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "位置不存在"})
 		return
 	}
-	newImage, _, err := s.saveImage(r)
+	newImage, _, thumb, err := s.saveImage(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	keepImage := newImage == ""
-	updated, err := s.store.UpdateLocationImage(id, newImage, keepImage)
+	updated, err := s.store.UpdateLocationImage(id, newImage, thumb, keepImage)
 	if err != nil {
-		s.removeImage(newImage)
+		s.removeImage(newImage, thumb)
 		if errors.Is(err, ErrNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "位置不存在"})
 			return
@@ -271,7 +325,7 @@ func (s *server) uploadLocationImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !keepImage && prev.ImageFile != "" && prev.ImageFile != newImage {
-		s.removeImage(prev.ImageFile)
+		s.removeImage(prev.ImageFile, prev.ThumbFile)
 	}
 	writeJSON(w, http.StatusOK, updated)
 }
@@ -287,7 +341,7 @@ func (s *server) deleteLocation(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	default:
-		s.removeImage(old.ImageFile)
+		s.removeImage(old.ImageFile, old.ThumbFile)
 		writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 	}
 }
@@ -346,11 +400,13 @@ func (s *server) qrCode(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(png)
 }
 
-func (s *server) saveImage(r *http.Request) (string, string, error) {
+// saveImage 保存原图并同步生成缩略图；未上传图片时全部返回空。
+// 返回（原图文件名, 原始文件名, 缩略图文件名, 错误）。
+func (s *server) saveImage(r *http.Request) (string, string, string, error) {
 	file, header, err := r.FormFile("image")
 	if err != nil {
 		// 没有上传图片是允许的
-		return "", "", nil
+		return "", "", "", nil
 	}
 	defer file.Close()
 
@@ -365,24 +421,74 @@ func (s *server) saveImage(r *http.Request) (string, string, error) {
 				ext = ".jpg"
 			}
 		default:
-			return "", "", fmt.Errorf("不支持的图片类型：%s", ctype)
+			return "", "", "", fmt.Errorf("不支持的图片类型：%s", ctype)
 		}
 	}
 
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
 	name := hex.EncodeToString(b) + ext
+	thumb := strings.TrimSuffix(name, ext) + ".thumb.jpg"
 	dst := filepath.Join(s.store.UploadDir(), name)
 	out, err := os.Create(dst)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
+	}
+	if _, err := copyLimited(out, file, maxUploadBytes+1); err != nil {
+		out.Close()
+		_ = os.Remove(dst)
+		return "", "", "", err
+	}
+	out.Close()
+
+	// 缩略图失败不影响上传主流程（例如超大图解码失败），前端会回落到原图。
+	if err := makeThumb(dst, filepath.Join(s.store.ThumbDir(), thumb), thumbMaxSide); err != nil {
+		log.Printf("生成缩略图失败（%s）：%v", name, err)
+		thumb = ""
+	}
+	return name, header.Filename, thumb, nil
+}
+
+// makeThumb 把图片等比缩到最长边不超过 maxSide，输出 JPEG（体积小、列表加载快）。
+func makeThumb(src, dst string, maxSide int) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	img, _, err := image.Decode(in)
+	if err != nil {
+		return err
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return fmt.Errorf("图片尺寸异常")
+	}
+	scale := float64(maxSide) / float64(w)
+	if h > w {
+		scale = float64(maxSide) / float64(h)
+	}
+	nw, nh := w, h
+	if scale < 1 {
+		nw = int(math.Round(float64(w) * scale))
+		nh = int(math.Round(float64(h) * scale))
+		if nw < 1 {
+			nw = 1
+		}
+		if nh < 1 {
+			nh = 1
+		}
+	}
+	thumbImg := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	draw.CatmullRom.Scale(thumbImg, thumbImg.Bounds(), img, b, draw.Src, nil)
+
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
 	}
 	defer out.Close()
-	if _, err := copyLimited(out, file, maxUploadBytes+1); err != nil {
-		_ = os.Remove(dst)
-		return "", "", err
-	}
-	return name, header.Filename, nil
+	return jpeg.Encode(out, thumbImg, &jpeg.Options{Quality: 82})
 }
 
 func copyLimited(dst *os.File, src io.Reader, limit int64) (int64, error) {
@@ -408,12 +514,14 @@ func copyLimited(dst *os.File, src io.Reader, limit int64) (int64, error) {
 	}
 }
 
-func (s *server) removeImage(name string) {
-	if name == "" {
-		return
+// removeImage 同时清理原图与缩略图；文件名一律取 basename，杜绝路径穿越。
+func (s *server) removeImage(name, thumb string) {
+	if name != "" {
+		_ = os.Remove(filepath.Join(s.store.UploadDir(), filepath.Base(name)))
 	}
-	clean := filepath.Base(name)
-	_ = os.Remove(filepath.Join(s.store.UploadDir(), clean))
+	if thumb != "" {
+		_ = os.Remove(filepath.Join(s.store.ThumbDir(), filepath.Base(thumb)))
+	}
 }
 
 func parseItemForm(r *http.Request) (Item, error) {
@@ -438,14 +546,14 @@ func (s *server) createItem(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	imageFile, _, err := s.saveImage(r)
+	imageFile, _, thumbFile, err := s.saveImage(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	item, err := s.store.AddItem(in, imageFile)
+	item, err := s.store.AddItem(in, imageFile, thumbFile)
 	if err != nil {
-		s.removeImage(imageFile)
+		s.removeImage(imageFile, thumbFile)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -528,7 +636,7 @@ func (s *server) importItems(w http.ResponseWriter, r *http.Request) {
 			Quantity:     qty,
 			Tags:         normalizeTags(getField(row, "tags")),
 		}
-		if _, err := s.store.AddItem(in, ""); err != nil {
+		if _, err := s.store.AddItem(in, "", ""); err != nil {
 			failed++
 			errs = append(errs, map[string]any{"row": rowNo, "name": name, "reason": err.Error()})
 			continue
@@ -548,15 +656,15 @@ func (s *server) updateItem(w http.ResponseWriter, r *http.Request) {
 	}
 	// 记录更新前的图片，便于替换后清理
 	prev, _ := s.store.GetItem(id)
-	newImage, _, err := s.saveImage(r)
+	newImage, _, thumbImage, err := s.saveImage(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	keepImage := newImage == ""
-	updated, err := s.store.UpdateItem(id, in, newImage, keepImage)
+	updated, err := s.store.UpdateItem(id, in, newImage, thumbImage, keepImage)
 	if err != nil {
-		s.removeImage(newImage)
+		s.removeImage(newImage, thumbImage)
 		if errors.Is(err, ErrNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "物品不存在"})
 			return
@@ -566,7 +674,7 @@ func (s *server) updateItem(w http.ResponseWriter, r *http.Request) {
 	}
 	// 替换图片后清理旧图
 	if !keepImage && prev.ImageFile != "" && prev.ImageFile != newImage {
-		s.removeImage(prev.ImageFile)
+		s.removeImage(prev.ImageFile, prev.ThumbFile)
 	}
 	writeJSON(w, http.StatusOK, updated)
 }
@@ -582,7 +690,7 @@ func (s *server) deleteItem(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	s.removeImage(old.ImageFile)
+	s.removeImage(old.ImageFile, old.ThumbFile)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
@@ -593,6 +701,17 @@ func (s *server) serveUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.ServeFile(w, r, filepath.Join(s.store.UploadDir(), name))
+}
+
+// serveThumb 输出缩略图；地址中不含目录层级，只允许上传目录下的文件名。
+func (s *server) serveThumb(w http.ResponseWriter, r *http.Request) {
+	name := filepath.Base(r.PathValue("file"))
+	if name == "" || name == "." {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "public, max-age=604800")
+	http.ServeFile(w, r, filepath.Join(s.store.ThumbDir(), name))
 }
 
 func main() {
@@ -609,7 +728,19 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化存储失败：%v", err)
 	}
+	defer store.Close()
 	s := &server{store: store}
+
+	// 每小时清理过期会话，避免表无限增长。
+	go func() {
+		t := time.NewTicker(time.Hour)
+		defer t.Stop()
+		for range t.C {
+			if err := store.CleanupSessions(); err != nil {
+				log.Printf("清理过期会话失败：%v", err)
+			}
+		}
+	}()
 
 	sub, _ := fs.Sub(webFS, "web")
 	fileServer := http.FileServer(http.FS(sub))
@@ -638,6 +769,7 @@ func main() {
 	mux.HandleFunc("GET /api/qr", s.qrCode)
 	// 图片文件由 <img> 标签直接引用，无法携带请求头，保持开放（文件名为随机十六进制）。
 	mux.HandleFunc("GET /uploads/{file}", s.serveUpload)
+	mux.HandleFunc("GET /uploads/thumbs/{file}", s.serveThumb)
 	mux.Handle("GET /", fileServer)
 
 	srv := &http.Server{
@@ -647,7 +779,7 @@ func main() {
 		WriteTimeout: 30 * time.Second,
 	}
 
-	log.Printf("家庭物资管理服务已启动，监听 :%s，数据目录 %s", port, dataDir)
+	log.Printf("家庭物资管理 %s 已启动，监听 :%s，数据目录 %s（SQLite：%s）", Version, port, dataDir, store.DatabasePath())
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}

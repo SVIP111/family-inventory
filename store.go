@@ -2,6 +2,8 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	_ "modernc.org/sqlite"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -22,6 +25,7 @@ type Location struct {
 	ParentID  string `json:"parentId,omitempty"`
 	Name      string `json:"name"`
 	ImageFile string `json:"imageFile,omitempty"`
+	ThumbFile string `json:"thumbFile,omitempty"`
 	CreatedAt string `json:"createdAt"`
 }
 
@@ -36,6 +40,7 @@ type Item struct {
 	Barcode      string   `json:"barcode,omitempty"`
 	Tags         []string `json:"tags,omitempty"`
 	ImageFile    string   `json:"imageFile,omitempty"`
+	ThumbFile    string   `json:"thumbFile,omitempty"`
 	CreatedAt    string   `json:"createdAt"`
 	UpdatedAt    string   `json:"updatedAt"`
 }
@@ -48,19 +53,21 @@ type User struct {
 	CreatedAt    string `json:"createdAt"`
 }
 
+// dbFile 仅为兼容历史 data.json 的一次性迁移。
 type dbFile struct {
 	Locations []Location `json:"locations"`
 	Items     []Item     `json:"items"`
 	Users     []User     `json:"users,omitempty"`
 }
 
-// Store 基于 JSON 文件的持久化存储，读写加锁。
+// Store 基于 SQLite 的持久化存储；并发由数据库事务与 WAL 保证。
 type Store struct {
-	mu        sync.RWMutex
+	mu        sync.RWMutex // 仅用于迁移与本地缓存守卫
+	db        *sql.DB
 	dataDir   string
 	dbPath    string
 	uploadDir string
-	db        dbFile
+	thumbDir  string
 }
 
 var ErrNotFound = errors.New("not found")
@@ -99,59 +106,304 @@ func normalizeTags(raw string) []string {
 	return out
 }
 
+const schemaSQL = `
+CREATE TABLE IF NOT EXISTS locations (
+  id         TEXT PRIMARY KEY,
+  parent_id  TEXT NOT NULL DEFAULT '',
+  name       TEXT NOT NULL,
+  image_file TEXT NOT NULL DEFAULT '',
+  thumb_file TEXT NOT NULL DEFAULT '',
+  loc_path   TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_locations_parent ON locations(parent_id);
+
+CREATE TABLE IF NOT EXISTS items (
+  id            TEXT PRIMARY KEY,
+  name          TEXT NOT NULL,
+  description   TEXT NOT NULL DEFAULT '',
+  location_id   TEXT NOT NULL DEFAULT '',
+  location_name TEXT NOT NULL DEFAULT '',
+  quantity      INTEGER NOT NULL DEFAULT 1,
+  barcode       TEXT NOT NULL DEFAULT '',
+  tags          TEXT NOT NULL DEFAULT '[]',
+  tags_key      TEXT NOT NULL DEFAULT '',
+  image_file    TEXT NOT NULL DEFAULT '',
+  thumb_file    TEXT NOT NULL DEFAULT '',
+  loc_path      TEXT NOT NULL DEFAULT '',
+  search_text   TEXT NOT NULL DEFAULT '',
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_items_location ON items(location_id);
+CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);
+
+CREATE TABLE IF NOT EXISTS users (
+  id            TEXT PRIMARY KEY,
+  username      TEXT NOT NULL,
+  username_key  TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  username   TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+`
+
 func NewStore(dataDir string) (*Store, error) {
 	s := &Store{
 		dataDir:   dataDir,
-		dbPath:    filepath.Join(dataDir, "data.json"),
+		dbPath:    filepath.Join(dataDir, "inventory.db"),
 		uploadDir: filepath.Join(dataDir, "uploads"),
+		thumbDir:  filepath.Join(dataDir, "uploads", "thumbs"),
 	}
 	if err := os.MkdirAll(s.uploadDir, 0o755); err != nil {
 		return nil, err
 	}
-	if err := s.load(); err != nil {
+	if err := os.MkdirAll(s.thumbDir, 0o755); err != nil {
 		return nil, err
 	}
+
+	dsn := "file:" + s.dbPath + "?_pragma=busy_timeout(8000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(8)
+	db.SetConnMaxLifetime(0)
+	if err := db.Ping(); err != nil {
+		return nil, err
+	}
+	if _, err := db.Exec(schemaSQL); err != nil {
+		return nil, err
+	}
+	s.db = db
+
+	if err := s.importLegacyJSON(); err != nil {
+		return nil, err
+	}
+	if err := s.rebuildLocationPaths(); err != nil {
+		return nil, err
+	}
+	_ = s.CleanupSessions()
 	return s, nil
 }
 
-func (s *Store) load() error {
-	raw, err := os.ReadFile(s.dbPath)
+func (s *Store) Close() error {
+	if s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *Store) UploadDir() string  { return s.uploadDir }
+func (s *Store) ThumbDir() string   { return s.thumbDir }
+func (s *Store) DataDir() string    { return s.dataDir }
+func (s *Store) DatabasePath() string { return s.dbPath }
+
+// importLegacyJSON 把旧版 data.json 一次性导入 SQLite，成功后改名保留备份。
+func (s *Store) importLegacyJSON() error {
+	legacy := filepath.Join(s.dataDir, "data.json")
+	raw, err := os.ReadFile(legacy)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			s.db = dbFile{Locations: []Location{}, Items: []Item{}}
 			return nil
 		}
 		return err
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		s.db = dbFile{Locations: []Location{}, Items: []Item{}}
-		return nil
+		return os.Rename(legacy, legacy+".legacy")
 	}
-	return json.Unmarshal(raw, &s.db)
-}
+	var old dbFile
+	if err := json.Unmarshal(raw, &old); err != nil {
+		return fmt.Errorf("旧数据 data.json 解析失败：%w", err)
+	}
 
-// save 调用方需持有写锁。
-func (s *Store) save() error {
-	raw, err := json.MarshalIndent(s.db, "", "  ")
+	var count int
+	if err := s.db.QueryRow(`SELECT (SELECT COUNT(*) FROM items)+(SELECT COUNT(*) FROM locations)+(SELECT COUNT(*) FROM users)`).Scan(&count); err != nil {
+		return err
+	}
+	if count > 0 {
+		// 库中已有数据：不再重复导入，仅把旧文件改名以免反复读取。
+		return os.Rename(legacy, legacy+".legacy")
+	}
+	if len(old.Items) == 0 && len(old.Locations) == 0 && len(old.Users) == 0 {
+		return os.Rename(legacy, legacy+".legacy")
+	}
+
+	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
-	tmp := s.dbPath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	for _, l := range old.Locations {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO locations(id,parent_id,name,image_file,thumb_file,created_at) VALUES(?,?,?,?,?,?)`,
+			l.ID, l.ParentID, l.Name, l.ImageFile, l.ThumbFile, orNow(l.CreatedAt)); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	for _, it := range old.Items {
+		if it.Quantity <= 0 {
+			it.Quantity = 1
+		}
+		tags := normalizeTags(strings.Join(it.Tags, ","))
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO items(id,name,description,location_id,location_name,quantity,barcode,tags,tags_key,image_file,thumb_file,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			it.ID, it.Name, it.Description, it.LocationID, it.LocationName, it.Quantity, it.Barcode,
+			encodeTags(tags), tagsKey(tags), it.ImageFile, it.ThumbFile, orNow(it.CreatedAt), orNow(it.UpdatedAt)); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	for _, u := range old.Users {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO users(id,username,username_key,password_hash,created_at) VALUES(?,?,?,?,?)`,
+			u.ID, u.Username, strings.ToLower(u.Username), u.PasswordHash, orNow(u.CreatedAt)); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.dbPath)
+	return os.Rename(legacy, legacy+".legacy")
 }
 
-func (s *Store) UploadDir() string { return s.uploadDir }
+func orNow(v string) string {
+	if strings.TrimSpace(v) == "" {
+		return now()
+	}
+	return v
+}
 
 // ---------- 位置 ----------
+
+func locationPathMap(locs []Location) map[string]string {
+	byID := make(map[string]Location, len(locs))
+	for _, l := range locs {
+		byID[l.ID] = l
+	}
+	out := make(map[string]string, len(locs))
+	var build func(id string, depth int) string
+	build = func(id string, depth int) string {
+		if v, ok := out[id]; ok {
+			return v
+		}
+		l, ok := byID[id]
+		if !ok || depth > len(locs) {
+			return ""
+		}
+		var path string
+		if l.ParentID == "" || l.ParentID == id {
+			path = l.Name
+		} else {
+			parent := build(l.ParentID, depth+1)
+			if parent == "" {
+				path = l.Name
+			} else {
+				path = parent + " / " + l.Name
+			}
+		}
+		out[id] = path
+		return path
+	}
+	for _, l := range locs {
+		build(l.ID, 0)
+	}
+	return out
+}
+
+func (s *Store) allLocations() ([]Location, error) {
+	rows, err := s.db.Query(`SELECT id,parent_id,name,image_file,thumb_file,created_at FROM locations ORDER BY parent_id, name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Location, 0, 64)
+	for rows.Next() {
+		var l Location
+		if err := rows.Scan(&l.ID, &l.ParentID, &l.Name, &l.ImageFile, &l.ThumbFile, &l.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// rebuildLocationPaths 重算位置与物品的冗余检索列（路径、检索文本、标签键），
+// 保证迁移导入或父级路径变化后筛选与搜索仍然准确。
+func (s *Store) rebuildLocationPaths() error {
+	locs, err := s.allLocations()
+	if err != nil {
+		return err
+	}
+	paths := locationPathMap(locs)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	for _, l := range locs {
+		if _, err := tx.Exec(`UPDATE locations SET loc_path=? WHERE id=? AND loc_path<>?`, paths[l.ID], l.ID, paths[l.ID]); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+
+	rows, err := tx.Query(`SELECT id,name,description,location_id,location_name,barcode,tags FROM items`)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	type fix struct {
+		id      string
+		locPath string
+		search  string
+		key     string
+	}
+	var fixes []fix
+	for rows.Next() {
+		var id, name, desc, locID, locName, barcode, rawTags string
+		if err := rows.Scan(&id, &name, &desc, &locID, &locName, &barcode, &rawTags); err != nil {
+			rows.Close()
+			tx.Rollback()
+			return err
+		}
+		tags := decodeTags(rawTags)
+		it := Item{Name: name, Description: desc, LocationID: locID, LocationName: locName, Barcode: barcode, Tags: tags}
+		locPath := paths[locID]
+		fixes = append(fixes, fix{
+			id:      id,
+			locPath: strings.ToLower(locPath),
+			search:  searchText(it, locPath),
+			key:     tagsKey(tags),
+		})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		tx.Rollback()
+		return err
+	}
+	for _, f := range fixes {
+		if _, err := tx.Exec(`UPDATE items SET loc_path=?, search_text=?, tags_key=? WHERE id=?`, f.locPath, f.search, f.key, f.id); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
+}
 
 func (s *Store) ListLocations() []Location {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]Location, len(s.db.Locations))
-	copy(out, s.db.Locations)
+	out, err := s.allLocations()
+	if err != nil {
+		return []Location{}
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].ParentID != out[j].ParentID {
 			return out[i].ParentID < out[j].ParentID
@@ -161,20 +413,27 @@ func (s *Store) ListLocations() []Location {
 	return out
 }
 
-func (s *Store) locationByIDLocked(id string) (Location, bool) {
-	for _, l := range s.db.Locations {
-		if l.ID == id {
-			return l, true
-		}
+func (s *Store) locationByID(id string) (Location, bool) {
+	var l Location
+	err := s.db.QueryRow(`SELECT id,parent_id,name,image_file,thumb_file,created_at FROM locations WHERE id=?`, id).
+		Scan(&l.ID, &l.ParentID, &l.Name, &l.ImageFile, &l.ThumbFile, &l.CreatedAt)
+	if err != nil {
+		return Location{}, false
 	}
-	return Location{}, false
+	return l, true
 }
 
 // LocationByID 按 ID 查询位置。
 func (s *Store) LocationByID(id string) (Location, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.locationByIDLocked(id)
+	return s.locationByID(id)
+}
+
+func (s *Store) pathOf(id string) string {
+	locs, err := s.allLocations()
+	if err != nil {
+		return ""
+	}
+	return locationPathMap(locs)[id]
 }
 
 // AddLocation 在指定父位置下创建子位置；parentID 为空则为根位置。同名仅在同级判重。
@@ -183,109 +442,95 @@ func (s *Store) AddLocation(name, parentID, imageFile string) (Location, error) 
 	if name == "" {
 		return Location{}, fmt.Errorf("位置名称不能为空")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if parentID != "" {
-		if _, ok := s.locationByIDLocked(parentID); !ok {
+		if _, ok := s.locationByID(parentID); !ok {
 			return Location{}, fmt.Errorf("父位置不存在")
 		}
 	}
-	for _, l := range s.db.Locations {
-		if l.ParentID == parentID && strings.EqualFold(l.Name, name) {
-			return Location{}, fmt.Errorf("同级位置已存在：%s", name)
-		}
+	var dup int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM locations WHERE parent_id=? AND lower(name)=?`, parentID, strings.ToLower(name)).Scan(&dup); err != nil {
+		return Location{}, err
+	}
+	if dup > 0 {
+		return Location{}, fmt.Errorf("同级位置已存在：%s", name)
 	}
 	loc := Location{ID: newID(), ParentID: parentID, Name: name, ImageFile: imageFile, CreatedAt: now()}
-	s.db.Locations = append(s.db.Locations, loc)
-	if err := s.save(); err != nil {
+	path := name
+	if parentID != "" {
+		parent := s.pathOf(parentID)
+		if parent != "" {
+			path = parent + " / " + name
+		}
+	}
+	if _, err := s.db.Exec(`INSERT INTO locations(id,parent_id,name,image_file,thumb_file,loc_path,created_at) VALUES(?,?,?,?,?,?,?)`,
+		loc.ID, loc.ParentID, loc.Name, loc.ImageFile, loc.ThumbFile, path, loc.CreatedAt); err != nil {
 		return Location{}, err
 	}
 	return loc, nil
 }
 
 // UpdateLocationImage 替换位置布局图；keepImage 为 true 时保留原图。
-func (s *Store) UpdateLocationImage(id, imageFile string, keepImage bool) (Location, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	idx := -1
-	var old Location
-	for i, l := range s.db.Locations {
-		if l.ID == id {
-			idx = i
-			old = l
-			break
-		}
-	}
-	if idx < 0 {
+func (s *Store) UpdateLocationImage(id, imageFile, thumbFile string, keepImage bool) (Location, error) {
+	old, ok := s.locationByID(id)
+	if !ok {
 		return Location{}, ErrNotFound
 	}
 	if !keepImage {
 		old.ImageFile = imageFile
+		old.ThumbFile = thumbFile
 	}
-	s.db.Locations[idx] = old
-	if err := s.save(); err != nil {
+	res, err := s.db.Exec(`UPDATE locations SET image_file=?, thumb_file=? WHERE id=?`, old.ImageFile, old.ThumbFile, id)
+	if err != nil {
 		return Location{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Location{}, ErrNotFound
 	}
 	return old, nil
 }
 
 // DeleteLocation 删除位置；存在物品引用或子位置时拒绝。返回被删记录便于清理图片。
 func (s *Store) DeleteLocation(id string) (Location, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, it := range s.db.Items {
-		if it.LocationID == id {
+	var refs int
+	if err := s.db.QueryRow(`SELECT (SELECT COUNT(*) FROM items WHERE location_id=?)+(SELECT COUNT(*) FROM locations WHERE parent_id=?)`, id, id).Scan(&refs); err != nil {
+		return Location{}, err
+	}
+	if refs > 0 {
+		var itemCnt int
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM items WHERE location_id=?`, id).Scan(&itemCnt)
+		if itemCnt > 0 {
 			return Location{}, fmt.Errorf("%w: 该位置下仍有物品，无法删除", ErrConflict)
 		}
+		return Location{}, fmt.Errorf("%w: 该位置下仍有子位置，无法删除", ErrConflict)
 	}
-	for _, l := range s.db.Locations {
-		if l.ParentID == id {
-			return Location{}, fmt.Errorf("%w: 该位置下仍有子位置，无法删除", ErrConflict)
-		}
-	}
-	idx := -1
-	var old Location
-	for i, l := range s.db.Locations {
-		if l.ID == id {
-			idx = i
-			old = l
-			break
-		}
-	}
-	if idx < 0 {
+	old, ok := s.locationByID(id)
+	if !ok {
 		return Location{}, ErrNotFound
 	}
-	s.db.Locations = append(s.db.Locations[:idx], s.db.Locations[idx+1:]...)
-	if err := s.save(); err != nil {
+	if _, err := s.db.Exec(`DELETE FROM locations WHERE id=?`, id); err != nil {
 		return Location{}, err
 	}
 	return old, nil
 }
 
-// locationPathLocked 向上拼接位置完整路径（如：主卧 / 衣柜）。调用方需持有读锁。
-func (s *Store) locationPathLocked(id string) string {
-	parts := []string{}
-	cur, ok := s.locationByIDLocked(id)
-	for ok {
-		parts = append([]string{cur.Name}, parts...)
-		cur, ok = s.locationByIDLocked(cur.ParentID)
-	}
-	return strings.Join(parts, " / ")
-}
-
-// descendantIDs 返回某节点及其全部后代节点 ID。调用方需持有读锁。
 func (s *Store) descendantIDs(root string) map[string]bool {
+	locs, err := s.allLocations()
+	if err != nil {
+		return map[string]bool{root: true}
+	}
 	out := map[string]bool{root: true}
-	var walk func(string)
-	walk = func(id string) {
-		for _, l := range s.db.Locations {
-			if l.ParentID == id && !out[l.ID] {
+	for i := 0; i < len(locs); i++ { // 反复扫描直到不再扩展（层级通常很浅）
+		changed := false
+		for _, l := range locs {
+			if out[l.ParentID] && !out[l.ID] {
 				out[l.ID] = true
-				walk(l.ID)
+				changed = true
 			}
 		}
+		if !changed {
+			break
+		}
 	}
-	walk(root)
 	return out
 }
 
@@ -294,10 +539,10 @@ func pathKey(s string) string {
 	return strings.ReplaceAll(strings.TrimSpace(s), " ", "")
 }
 
-// resolveLocationLocked 按 ID 解析位置；ID 为空时按完整路径或根级名称查找，都未命中则新建根位置。调用方需持有写锁。
-func (s *Store) resolveLocationLocked(id, name string) (Location, error) {
+// resolveLocation 按 ID 解析位置；ID 为空时按完整路径或根级名称查找，都未命中则新建。
+func (s *Store) resolveLocation(id, name string) (Location, error) {
 	if id != "" {
-		if loc, ok := s.locationByIDLocked(id); ok {
+		if loc, ok := s.locationByID(id); ok {
 			return loc, nil
 		}
 		return Location{}, fmt.Errorf("所选位置不存在")
@@ -306,25 +551,27 @@ func (s *Store) resolveLocationLocked(id, name string) (Location, error) {
 	if name == "" {
 		return Location{}, fmt.Errorf("位置不能为空")
 	}
-	// 先按完整路径精确匹配（兼容子位置）
 	key := pathKey(name)
-	for _, l := range s.db.Locations {
-		if pathKey(s.locationPathLocked(l.ID)) == key {
+	locs, err := s.allLocations()
+	if err != nil {
+		return Location{}, err
+	}
+	paths := locationPathMap(locs)
+	for _, l := range locs {
+		if pathKey(paths[l.ID]) == key {
 			return l, nil
 		}
 	}
-	// 再按根级名称匹配
-	for _, l := range s.db.Locations {
+	for _, l := range locs {
 		if l.ParentID == "" && strings.EqualFold(l.Name, name) {
 			return l, nil
 		}
 	}
-	// 都未命中：按 "/" 逐级查找或创建层级（如 主卧 / 衣柜）
-	return s.resolveOrCreatePathLocked(name), nil
+	return s.resolveOrCreatePath(name), nil
 }
 
-// resolveOrCreatePathLocked 按路径逐级查找位置，缺失的节点自动创建。调用方需持有写锁。
-func (s *Store) resolveOrCreatePathLocked(name string) Location {
+// resolveOrCreatePath 按 "/" 逐级查找位置，缺失的节点自动创建。如「主卧 / 衣柜」。
+func (s *Store) resolveOrCreatePath(name string) Location {
 	parts := []string{}
 	for _, p := range strings.Split(name, "/") {
 		p = strings.TrimSpace(p)
@@ -335,19 +582,21 @@ func (s *Store) resolveOrCreatePathLocked(name string) Location {
 	var parentID string
 	var cur Location
 	for _, p := range parts {
-		found := false
-		for _, l := range s.db.Locations {
-			if l.ParentID == parentID && strings.EqualFold(l.Name, p) {
-				cur = l
-				found = true
-				break
-			}
+		var found Location
+		err := s.db.QueryRow(`SELECT id,parent_id,name,image_file,thumb_file,created_at FROM locations WHERE parent_id=? AND lower(name)=?`,
+			parentID, strings.ToLower(p)).
+			Scan(&found.ID, &found.ParentID, &found.Name, &found.ImageFile, &found.ThumbFile, &found.CreatedAt)
+		if err == nil {
+			cur = found
+			parentID = cur.ID
+			continue
 		}
-		if !found {
-			cur = Location{ID: newID(), ParentID: parentID, Name: p, CreatedAt: now()}
-			s.db.Locations = append(s.db.Locations, cur)
+		loc, err := s.AddLocation(p, parentID, "")
+		if err != nil {
+			return cur
 		}
-		parentID = cur.ID
+		cur = loc
+		parentID = loc.ID
 	}
 	return cur
 }
@@ -361,67 +610,154 @@ type ItemFilter struct {
 	Query        string
 }
 
+func encodeTags(tags []string) string {
+	if len(tags) == 0 {
+		return "[]"
+	}
+	raw, err := json.Marshal(tags)
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
+}
+
+func decodeTags(raw string) []string {
+	if strings.TrimSpace(raw) == "" || raw == "[]" {
+		return nil
+	}
+	var tags []string
+	if err := json.Unmarshal([]byte(raw), &tags); err != nil {
+		return nil
+	}
+	return tags
+}
+
+// tagsKey 生成「|a|b|」形式的检索键，便于整词精确匹配而不误伤「a1」。
+func tagsKey(tags []string) string {
+	if len(tags) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, t := range tags {
+		b.WriteString("|")
+		b.WriteString(strings.ToLower(t))
+	}
+	b.WriteString("|")
+	return b.String()
+}
+
+func searchText(it Item, locPath string) string {
+	return strings.ToLower(strings.Join([]string{
+		it.Name, it.Description, locPath, it.LocationName, it.Barcode, strings.Join(it.Tags, " "),
+	}, " "))
+}
+
+type itemRow struct {
+	ID           string
+	Name         string
+	Description  string
+	LocationID   string
+	LocationName string
+	Quantity     int
+	Barcode      string
+	Tags         string
+	ImageFile    string
+	ThumbFile    string
+	CreatedAt    string
+	UpdatedAt    string
+}
+
+func (r *itemRow) item() Item {
+	return Item{
+		ID: r.ID, Name: r.Name, Description: r.Description, LocationID: r.LocationID,
+		LocationName: r.LocationName, Quantity: r.Quantity, Barcode: r.Barcode,
+		Tags: decodeTags(r.Tags), ImageFile: r.ImageFile, ThumbFile: r.ThumbFile,
+		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+	}
+}
+
+const itemColumns = `id,name,description,location_id,location_name,quantity,barcode,tags,image_file,thumb_file,created_at,updated_at`
+
+func scanItemRow(sc interface{ Scan(...any) error }) (Item, error) {
+	var r itemRow
+	if err := sc.Scan(&r.ID, &r.Name, &r.Description, &r.LocationID, &r.LocationName, &r.Quantity,
+		&r.Barcode, &r.Tags, &r.ImageFile, &r.ThumbFile, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		return Item{}, err
+	}
+	return r.item(), nil
+}
+
 func (s *Store) ListItems(f ItemFilter) []Item {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	q := strings.ToLower(strings.TrimSpace(f.Query))
 	locName := strings.ToLower(strings.TrimSpace(f.LocationName))
 	tag := strings.ToLower(strings.TrimSpace(f.Tag))
 
-	var subtree map[string]bool
+	conds := make([]string, 0, 3)
+	args := make([]any, 0, 4)
+
 	if f.LocationID != "" {
-		subtree = s.descendantIDs(f.LocationID)
+		subtree := s.descendantIDs(f.LocationID)
+		ids := make([]string, 0, len(subtree))
+		for id := range subtree {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		ph := make([]string, len(ids))
+		for i, id := range ids {
+			ph[i] = "?"
+			args = append(args, id)
+		}
+		conds = append(conds, "location_id IN ("+strings.Join(ph, ",")+")")
+	}
+	if locName != "" {
+		conds = append(conds, "(instr(lower(location_name), ?) > 0 OR instr(loc_path, ?) > 0)")
+		args = append(args, locName, locName)
+	}
+	if tag != "" {
+		conds = append(conds, "instr(tags_key, ?) > 0")
+		args = append(args, "|"+tag+"|")
+	}
+	if q != "" {
+		conds = append(conds, "instr(search_text, ?) > 0")
+		args = append(args, q)
 	}
 
-	// 预计算每个位置的完整路径，便于按父级位置名 / 路径命中子位置物品。
-	pathByLoc := make(map[string]string, len(s.db.Locations))
-	for _, l := range s.db.Locations {
-		pathByLoc[l.ID] = s.locationPathLocked(l.ID)
+	query := `SELECT ` + itemColumns + ` FROM items`
+	if len(conds) > 0 {
+		query += " WHERE " + strings.Join(conds, " AND ")
 	}
+	query += " ORDER BY updated_at DESC"
 
-	out := make([]Item, 0, len(s.db.Items))
-	for _, it := range s.db.Items {
-		if subtree != nil && !subtree[it.LocationID] {
-			continue
-		}
-		locPath := pathByLoc[it.LocationID]
-		if locName != "" {
-			if !strings.Contains(strings.ToLower(it.LocationName), locName) &&
-				!strings.Contains(strings.ToLower(locPath), locName) {
-				continue
-			}
-		}
-		if tag != "" {
-			hit := false
-			for _, t := range it.Tags {
-				if strings.EqualFold(t, f.Tag) {
-					hit = true
-					break
-				}
-			}
-			if !hit {
-				continue
-			}
-		}
-		if q != "" {
-			hay := strings.ToLower(it.Name + " " + it.Description + " " + locPath + " " + it.LocationName + " " + it.Barcode + " " + strings.Join(it.Tags, " "))
-			if !strings.Contains(hay, q) {
-				continue
-			}
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return []Item{}
+	}
+	defer rows.Close()
+	out := make([]Item, 0, 128)
+	for rows.Next() {
+		it, err := scanItemRow(rows)
+		if err != nil {
+			return []Item{}
 		}
 		out = append(out, it)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt > out[j].UpdatedAt })
 	return out
 }
 
 // AllTags 返回全部物品去重后的标签，按名称排序。
 func (s *Store) AllTags() []string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	rows, err := s.db.Query(`SELECT tags FROM items`)
+	if err != nil {
+		return []string{}
+	}
+	defer rows.Close()
 	seen := map[string]string{}
-	for _, it := range s.db.Items {
-		for _, t := range it.Tags {
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			continue
+		}
+		for _, t := range decodeTags(raw) {
 			key := strings.ToLower(t)
 			if _, ok := seen[key]; !ok {
 				seen[key] = t
@@ -450,34 +786,67 @@ func (s *Store) RenameTag(oldName, newName string) error {
 	if strings.EqualFold(oldName, newName) {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	changed := false
-	for i := range s.db.Items {
-		tags := s.db.Items[i].Tags
-		replaced := false
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	rows, err := tx.Query(`SELECT id,tags,search_text,loc_path FROM items WHERE instr(tags_key, ?) > 0`, "|"+strings.ToLower(oldName)+"|")
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	type upd struct {
+		id     string
+		tags   string
+		key    string
+		search string
+	}
+	var todo []upd
+	for rows.Next() {
+		var id, raw, search, locPath string
+		if err := rows.Scan(&id, &raw, &search, &locPath); err != nil {
+			rows.Close()
+			tx.Rollback()
+			return err
+		}
+		tags := decodeTags(raw)
 		seen := map[string]bool{}
 		out := make([]string, 0, len(tags))
 		for _, t := range tags {
 			if strings.EqualFold(t, oldName) {
-				replaced = true
 				t = newName
 			}
-			key := strings.ToLower(t)
-			if !seen[key] {
-				seen[key] = true
+			k := strings.ToLower(t)
+			if !seen[k] {
+				seen[k] = true
 				out = append(out, t)
 			}
 		}
-		if replaced {
-			s.db.Items[i].Tags = out
-			changed = true
-		}
+		blob, _ := json.Marshal(out)
+		todo = append(todo, upd{
+			id:     id,
+			tags:   string(blob),
+			key:    tagsKey(out),
+			search: strings.ToLower(strings.ReplaceAll(search, strings.ToLower(oldName), strings.ToLower(newName))),
+		})
 	}
-	if !changed {
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if len(todo) == 0 {
+		tx.Rollback()
 		return ErrNotFound
 	}
-	return s.save()
+	for _, u := range todo {
+		if _, err := tx.Exec(`UPDATE items SET tags=?, tags_key=?, search_text=? WHERE id=?`, u.tags, u.key, u.search, u.id); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // SummarySegment 是汇总饼图的一个分片：Count 为物品件数，Quantity 为数量合计。
@@ -505,8 +874,14 @@ type SummaryResult struct {
 // Summary 按位置、按标签汇总全部物品，并给出数量最高的前 10 件物品；
 // 无位置归入「未分配位置」，无标签归入「无标签」。
 func (s *Store) Summary() SummaryResult {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	locs, _ := s.allLocations()
+	paths := locationPathMap(locs)
+
+	rows, err := s.db.Query(`SELECT id,name,quantity,location_id,tags FROM items`)
+	if err != nil {
+		return SummaryResult{ByLocation: []SummarySegment{}, ByTag: []SummarySegment{}, TopItems: []TopItem{}}
+	}
+	defer rows.Close()
 
 	locMap := map[string]*SummarySegment{}
 	tagMap := map[string]*SummarySegment{}
@@ -521,25 +896,26 @@ func (s *Store) Summary() SummaryResult {
 	}
 
 	var topPool []TopItem
-	for _, it := range s.db.Items {
-		locName := s.locationPathLocked(it.LocationID)
+	for rows.Next() {
+		var id, name, rawTags, locID string
+		var qty int
+		if err := rows.Scan(&id, &name, &qty, &locID, &rawTags); err != nil {
+			continue
+		}
+		locName := paths[locID]
 		if locName == "" {
 			locName = "未分配位置"
 		}
-		add(locMap, locName, it.Quantity)
-		if len(it.Tags) == 0 {
-			add(tagMap, "无标签", it.Quantity)
+		add(locMap, locName, qty)
+		tags := decodeTags(rawTags)
+		if len(tags) == 0 {
+			add(tagMap, "无标签", qty)
 		} else {
-			for _, t := range it.Tags {
-				add(tagMap, t, it.Quantity)
+			for _, t := range tags {
+				add(tagMap, t, qty)
 			}
 		}
-		topPool = append(topPool, TopItem{
-			ID:       it.ID,
-			Name:     it.Name,
-			Quantity: it.Quantity,
-			Location: locName,
-		})
+		topPool = append(topPool, TopItem{ID: id, Name: name, Quantity: qty, Location: locName})
 	}
 
 	toSlice := func(m map[string]*SummarySegment) []SummarySegment {
@@ -574,24 +950,34 @@ func (s *Store) Summary() SummaryResult {
 }
 
 func (s *Store) GetItem(id string) (Item, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, it := range s.db.Items {
-		if it.ID == id {
-			return it, nil
+	row := s.db.QueryRow(`SELECT `+itemColumns+` FROM items WHERE id=?`, id)
+	it, err := scanItemRow(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Item{}, ErrNotFound
 		}
+		return Item{}, err
 	}
-	return Item{}, ErrNotFound
+	return it, nil
 }
 
-func (s *Store) AddItem(in Item, imageFile string) (Item, error) {
+// insertItem 写入一行物品，同时算好冗余检索列。
+func (s *Store) insertItem(it Item) error {
+	locPath := s.pathOf(it.LocationID)
+	_, err := s.db.Exec(`INSERT INTO items(id,name,description,location_id,location_name,quantity,barcode,tags,tags_key,image_file,thumb_file,loc_path,search_text,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		it.ID, it.Name, it.Description, it.LocationID, it.LocationName, it.Quantity, it.Barcode,
+		encodeTags(it.Tags), tagsKey(it.Tags), it.ImageFile, it.ThumbFile,
+		strings.ToLower(locPath), searchText(it, locPath), it.CreatedAt, it.UpdatedAt)
+	return err
+}
+
+func (s *Store) AddItem(in Item, imageFile, thumbFile string) (Item, error) {
 	in.Name = strings.TrimSpace(in.Name)
 	if in.Name == "" {
 		return Item{}, fmt.Errorf("物品名称不能为空")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	loc, err := s.resolveLocationLocked(in.LocationID, in.LocationName)
+	loc, err := s.resolveLocation(in.LocationID, in.LocationName)
 	if err != nil {
 		return Item{}, err
 	}
@@ -605,35 +991,25 @@ func (s *Store) AddItem(in Item, imageFile string) (Item, error) {
 	in.Barcode = strings.TrimSpace(in.Barcode)
 	in.Tags = normalizeTags(strings.Join(in.Tags, ","))
 	in.ImageFile = imageFile
+	in.ThumbFile = thumbFile
 	in.CreatedAt = ts
 	in.UpdatedAt = ts
-	s.db.Items = append(s.db.Items, in)
-	if err := s.save(); err != nil {
+	if err := s.insertItem(in); err != nil {
 		return Item{}, err
 	}
 	return in, nil
 }
 
-func (s *Store) UpdateItem(id string, in Item, imageFile string, keepImage bool) (Item, error) {
+func (s *Store) UpdateItem(id string, in Item, imageFile, thumbFile string, keepImage bool) (Item, error) {
 	in.Name = strings.TrimSpace(in.Name)
 	if in.Name == "" {
 		return Item{}, fmt.Errorf("物品名称不能为空")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	idx := -1
-	var old Item
-	for i, it := range s.db.Items {
-		if it.ID == id {
-			idx = i
-			old = it
-			break
-		}
+	old, err := s.GetItem(id)
+	if err != nil {
+		return Item{}, err
 	}
-	if idx < 0 {
-		return Item{}, ErrNotFound
-	}
-	loc, err := s.resolveLocationLocked(in.LocationID, in.LocationName)
+	loc, err := s.resolveLocation(in.LocationID, in.LocationName)
 	if err != nil {
 		return Item{}, err
 	}
@@ -650,31 +1026,28 @@ func (s *Store) UpdateItem(id string, in Item, imageFile string, keepImage bool)
 	old.UpdatedAt = now()
 	if !keepImage {
 		old.ImageFile = imageFile
+		old.ThumbFile = thumbFile
 	}
-	s.db.Items[idx] = old
-	if err := s.save(); err != nil {
+	locPath := s.pathOf(old.LocationID)
+	res, err := s.db.Exec(`UPDATE items SET name=?, description=?, location_id=?, location_name=?, quantity=?, barcode=?, tags=?, tags_key=?, image_file=?, thumb_file=?, loc_path=?, search_text=?, updated_at=? WHERE id=?`,
+		old.Name, old.Description, old.LocationID, old.LocationName, old.Quantity, old.Barcode,
+		encodeTags(old.Tags), tagsKey(old.Tags), old.ImageFile, old.ThumbFile,
+		strings.ToLower(locPath), searchText(old, locPath), old.UpdatedAt, id)
+	if err != nil {
 		return Item{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Item{}, ErrNotFound
 	}
 	return old, nil
 }
 
 func (s *Store) DeleteItem(id string) (Item, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	idx := -1
-	var old Item
-	for i, it := range s.db.Items {
-		if it.ID == id {
-			idx = i
-			old = it
-			break
-		}
+	old, err := s.GetItem(id)
+	if err != nil {
+		return Item{}, err
 	}
-	if idx < 0 {
-		return Item{}, ErrNotFound
-	}
-	s.db.Items = append(s.db.Items[:idx], s.db.Items[idx+1:]...)
-	if err := s.save(); err != nil {
+	if _, err := s.db.Exec(`DELETE FROM items WHERE id=?`, id); err != nil {
 		return Item{}, err
 	}
 	return old, nil
@@ -684,9 +1057,11 @@ func (s *Store) DeleteItem(id string) (Item, error) {
 
 // UserCount 返回已注册账号数量。
 func (s *Store) UserCount() int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return len(s.db.Users)
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err != nil {
+		return 0
+	}
+	return n
 }
 
 // RegisterUser 注册首个账号；系统已有账号时拒绝（ErrConflict）。
@@ -698,23 +1073,23 @@ func (s *Store) RegisterUser(username, password string) (User, error) {
 	if len(password) < 6 || len(password) > 64 {
 		return User{}, fmt.Errorf("密码长度需为 6–64 个字符")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.db.Users) > 0 {
+	if s.UserCount() > 0 {
 		return User{}, fmt.Errorf("%w: 系统已存在账号，请直接登录", ErrConflict)
 	}
-	for _, u := range s.db.Users {
-		if strings.EqualFold(u.Username, username) {
-			return User{}, fmt.Errorf("%w: 用户名已存在", ErrConflict)
-		}
+	var dup int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE username_key=?`, strings.ToLower(username)).Scan(&dup); err != nil {
+		return User{}, err
+	}
+	if dup > 0 {
+		return User{}, fmt.Errorf("%w: 用户名已存在", ErrConflict)
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return User{}, err
 	}
 	u := User{ID: newID(), Username: username, PasswordHash: string(hash), CreatedAt: now()}
-	s.db.Users = append(s.db.Users, u)
-	if err := s.save(); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO users(id,username,username_key,password_hash,created_at) VALUES(?,?,?,?,?)`,
+		u.ID, u.Username, strings.ToLower(u.Username), u.PasswordHash, u.CreatedAt); err != nil {
 		return User{}, err
 	}
 	return u, nil
@@ -723,32 +1098,66 @@ func (s *Store) RegisterUser(username, password string) (User, error) {
 // VerifyUser 校验用户名密码；失败返回通用错误，避免枚举账号。
 func (s *Store) VerifyUser(username, password string) (User, error) {
 	username = strings.TrimSpace(username)
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, u := range s.db.Users {
-		if strings.EqualFold(u.Username, username) {
-			if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)) == nil {
-				return u, nil
-			}
+	var u User
+	err := s.db.QueryRow(`SELECT id,username,password_hash,created_at FROM users WHERE username_key=?`, strings.ToLower(username)).
+		Scan(&u.ID, &u.Username, &u.PasswordHash, &u.CreatedAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			return User{}, fmt.Errorf("用户名或密码错误")
 		}
+		return User{}, err
 	}
-	return User{}, fmt.Errorf("用户名或密码错误")
+	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)) != nil {
+		return User{}, fmt.Errorf("用户名或密码错误")
+	}
+	return u, nil
+}
+
+// ---------- 会话（持久化，重启不掉登录） ----------
+
+func hashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// CreateSession 记录会话。仅存令牌哈希，数据库泄露也无法冒用。
+func (s *Store) CreateSession(token, username string, expiresAt time.Time) error {
+	_, err := s.db.Exec(`INSERT INTO sessions(token_hash,username,created_at,expires_at) VALUES(?,?,?,?)`,
+		hashToken(token), username, now(), expiresAt.Unix())
+	return err
+}
+
+// SessionUser 查会话对应的用户名，过期视为无效。
+func (s *Store) SessionUser(token string) (string, bool) {
+	if token == "" {
+		return "", false
+	}
+	var name string
+	err := s.db.QueryRow(`SELECT username FROM sessions WHERE token_hash=? AND expires_at>?`, hashToken(token), time.Now().Unix()).Scan(&name)
+	if err != nil {
+		return "", false
+	}
+	return name, true
+}
+
+func (s *Store) DeleteSession(token string) {
+	_, _ = s.db.Exec(`DELETE FROM sessions WHERE token_hash=?`, hashToken(token))
+}
+
+// CleanupSessions 清理过期会话。
+func (s *Store) CleanupSessions() error {
+	_, err := s.db.Exec(`DELETE FROM sessions WHERE expires_at<=?`, time.Now().Unix())
+	return err
 }
 
 // Stats 返回主页仪表盘统计数据。
 func (s *Store) Stats() map[string]int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	withImage := 0
-	for _, it := range s.db.Items {
-		if it.ImageFile != "" {
-			withImage++
-		}
-	}
+	var items, locations, withImage int
+	_ = s.db.QueryRow(`SELECT COUNT(*), COUNT(*) FILTER (WHERE image_file<>'') FROM items`).Scan(&items, &withImage)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM locations`).Scan(&locations)
 	return map[string]int{
-		"items":      len(s.db.Items),
-		"locations":  len(s.db.Locations),
-		"withImage":  withImage,
+		"items":     items,
+		"locations": locations,
+		"withImage": withImage,
 	}
 }

@@ -1,0 +1,12 @@
+.git
+.gitignore
+.github
+dist
+data
+uploads
+docs
+*.tar
+*.tar.gz
+*.log
+family-inventory
+inventory
