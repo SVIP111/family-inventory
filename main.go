@@ -34,7 +34,7 @@ import (
 var webFS embed.FS
 
 // Version 是系统版本号，打包镜像与页面展示均以此为准。
-const Version = "1.0.2"
+const Version = "1.0.3"
 
 const maxUploadBytes = 10 << 20 // 10 MB
 const thumbMaxSide = 480       // 缩略图最长边
@@ -298,6 +298,30 @@ func (s *server) createLocation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, loc)
+}
+
+// renameLocation 重命名位置：返回新位置对象，并把该位置子树下物品的
+// 显示名与检索路径一并刷新（items 为受影响的物品数量）。
+func (s *server) renameLocation(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+		return
+	}
+	loc, affected, err := s.store.RenameLocation(id, body.Name)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "位置不存在"})
+	case errors.Is(err, ErrConflict):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	case err != nil:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "location": loc, "items": affected})
+	}
 }
 
 // uploadLocationImage 上传或替换某位置的布局图片。
@@ -757,6 +781,7 @@ func main() {
 	mux.HandleFunc("PUT /api/tags/rename", s.renameTag)
 	mux.HandleFunc("GET /api/locations", s.listLocations)
 	mux.HandleFunc("POST /api/locations", s.createLocation)
+	mux.HandleFunc("PUT /api/locations/{id}/rename", s.renameLocation)
 	mux.HandleFunc("POST /api/locations/{id}/image", s.uploadLocationImage)
 	mux.HandleFunc("DELETE /api/locations/{id}", s.deleteLocation)
 	mux.HandleFunc("GET /api/tags", s.listTags)

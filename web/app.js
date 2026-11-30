@@ -372,6 +372,7 @@ function renderNode(loc, depth) {
         <span class="tree-actions">
           <button type="button" class="btn ghost small" data-loc-image="${esc(loc.id)}" title="上传 / 更换布局图">🖼️ 布局图</button>
           <button type="button" class="btn ghost small" data-qr-loc="${esc(loc.id)}" title="查看位置二维码">▦ 二维码</button>
+          <button type="button" class="btn ghost small" data-rename-loc="${esc(loc.id)}" title="修改位置名称（已存该位置的物品会同步更新）">✏️ 改名</button>
           <button type="button" class="btn ghost small" data-add-child="${esc(loc.id)}">＋子位置</button>
           <button type="button" class="btn danger-ghost small" data-del-loc="${esc(loc.id)}"
             ${blocked ? "disabled" : ""} title="${blocked ? "存在物品或子位置，无法删除" : "删除该位置"}">删除</button>
@@ -1084,6 +1085,24 @@ $("location-list").addEventListener("click", async (e) => {
     if (state.expanded.has(id)) state.expanded.delete(id);
     else state.expanded.add(id);
     renderLocationList();
+    return;
+  }
+
+  const renameBtn = e.target.closest("[data-rename-loc]");
+  if (renameBtn) {
+    const id = renameBtn.dataset.renameLoc;
+    const loc = state.byId[id];
+    const input = prompt(`修改位置名称（当前：${loc ? loc.name : ""}）`, loc ? loc.name : "");
+    if (input === null) return;
+    const name = input.trim();
+    if (!name) { toast("位置名称不能为空", true); return; }
+    try {
+      const res = await api("PUT", `/api/locations/${id}/rename`, { name });
+      toast(`已改名为「${name}」${res && res.items ? `，同步更新 ${res.items} 件物品` : ""}`);
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, true);
+    }
     return;
   }
 

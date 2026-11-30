@@ -2,13 +2,13 @@
 
 一个自托管的家庭物品 / 位置台账工具：Go 静态后端 + 内嵌原生 HTML/JS 前端，单容器部署，数据以 SQLite 单文件数据库 + 图片文件持久化，适合家庭内网使用。
 
-**当前版本：v1.0.2**（用户菜单「关于」弹窗内查看版本号）。
+**当前版本：v1.0.3**（用户菜单「关于」弹窗内查看版本号）。
 
 ## 功能特性
 
 - **账号登录 / 首次注册**：首次打开注册管理员账号，之后登录使用；密码 bcrypt 哈希存储，数据接口需登录后访问。
 - **登录态持久化**：会话写入数据库（仅存令牌哈希）并以 HttpOnly Cookie 下发，容器重启、浏览器关闭都不会掉登录，有效期 30 天。
-- **层级位置树**：位置支持多级父子结构（如 `主卧 → 主卧衣柜 → 第一层`），按父位置筛选自动包含全部后代位置。
+- **层级位置树**：位置支持多级父子结构（如 `主卧 → 主卧衣柜 → 第一层`），按父位置筛选自动包含全部后代位置。位置可随时改名（`PUT /api/locations/{id}/rename`）：已存放在该位置（含全部子位置）的物品显示名、完整路径、搜索索引会一并更新，旧名立即失效、新名立即可筛。
 - **物品台账**：名称、位置、数量、条码 / 编号、标签、备注、配图；网格 / 列表两种视图；关键字搜索命中名称、备注、位置完整路径、条码与标签。
 - **缩略图**：上传图片时自动生成最长边 480px 的 JPEG 缩略图，列表与位置树只加载缩略图，详情弹窗才加载原图，弱网 / 手机访问明显更快。
 - **物品详情**：点击卡片 / 行弹出详情窗，展示图片、位置路径、数量、条码、标签、备注与时间，可跳转编辑或查看二维码。
@@ -70,10 +70,10 @@ INV_DATA=./data PORT=8080 ./inventory
 推送 `v*` 标签后 GitHub Actions 会自动构建 `linux/amd64` 与 `linux/arm64` 两套镜像：
 
 ```bash
-docker pull ghcr.io/svip111/family-inventory:1.0.2
+docker pull ghcr.io/svip111/family-inventory:1.0.3
 docker run -d --name family-inventory --restart unless-stopped \
   -p 8080:8080 -v /share/Container/family-inventory/data:/data \
-  ghcr.io/svip111/family-inventory:1.0.2
+  ghcr.io/svip111/family-inventory:1.0.3
 ```
 
 > 国内网络拉 `ghcr.io` 若缓慢，可在 NAS 上配置镜像加速，或改用下方离线镜像包导入。
@@ -81,13 +81,13 @@ docker run -d --name family-inventory --restart unless-stopped \
 ### 方式二：本地导入离线镜像包
 
 ```bash
-docker load -i family-inventory-1.0.2-amd64.tar
+docker load -i family-inventory-1.0.3-amd64.tar
 docker run -d \
   --name family-inventory \
   --restart unless-stopped \
   -p 8080:8080 \
   -v /share/Container/family-inventory/data:/data \
-  family-inventory:1.0.2
+  family-inventory:1.0.3
 ```
 
 或使用随附的 `docker-compose.yml`：
@@ -99,7 +99,7 @@ docker compose up -d
 ### 方式三：自行构建多架构镜像
 
 ```bash
-docker buildx build --platform linux/amd64,linux/arm64 -t family-inventory:1.0.2 --load .
+docker buildx build --platform linux/amd64,linux/arm64 -t family-inventory:1.0.3 --load .
 ```
 
 详细的 NAS 导入步骤、校验和与注意事项见 [`docs/部署说明.md`](docs/部署说明.md)。

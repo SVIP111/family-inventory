@@ -490,6 +490,59 @@ func (s *Store) UpdateLocationImage(id, imageFile, thumbFile string, keepImage b
 }
 
 // DeleteLocation 删除位置；存在物品引用或子位置时拒绝。返回被删记录便于清理图片。
+// RenameLocation 重命名位置，并同步刷新该位置及其子树下所有物品的
+// 显示名（location_name）与冗余检索列（loc_path / search_text），
+// 保证物品列表、搜索和各维度筛选都立即反映新名称。
+func (s *Store) RenameLocation(id, newName string) (Location, int, error) {
+	newName = strings.TrimSpace(newName)
+	if newName == "" {
+		return Location{}, 0, fmt.Errorf("位置名称不能为空")
+	}
+	old, ok := s.locationByID(id)
+	if !ok {
+		return Location{}, 0, ErrNotFound
+	}
+	if old.Name == newName {
+		return old, 0, nil
+	}
+	var dup int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM locations WHERE parent_id=? AND lower(name)=? AND id<>?`,
+		old.ParentID, strings.ToLower(newName), id).Scan(&dup); err != nil {
+		return Location{}, 0, err
+	}
+	if dup > 0 {
+		return Location{}, 0, fmt.Errorf("%w: 同级位置已存在：%s", ErrConflict, newName)
+	}
+	if _, err := s.db.Exec(`UPDATE locations SET name=? WHERE id=?`, newName, id); err != nil {
+		return Location{}, 0, err
+	}
+	// 物品冗余的显示名跟随所属位置的新名称（父级改名时子位置物品的叶子名不变，这里统一按库内当前名称回填）。
+	if _, err := s.db.Exec(`UPDATE items SET location_name=COALESCE((SELECT l.name FROM locations l WHERE l.id=items.location_id), location_name) WHERE location_id<>''`); err != nil {
+		return Location{}, 0, err
+	}
+	if err := s.rebuildLocationPaths(); err != nil {
+		return Location{}, 0, err
+	}
+	var affected int
+	subtree := s.descendantIDs(id)
+	ids := make([]string, 0, len(subtree))
+	for k := range subtree {
+		ids = append(ids, k)
+	}
+	sort.Strings(ids)
+	ph := make([]string, len(ids))
+	args := make([]any, 0, len(ids))
+	for i, k := range ids {
+		ph[i] = "?"
+		args = append(args, k)
+	}
+	if len(ids) > 0 {
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM items WHERE location_id IN (`+strings.Join(ph, ",")+`)`, args...).Scan(&affected)
+	}
+	loc, _ := s.locationByID(id)
+	return loc, affected, nil
+}
+
 func (s *Store) DeleteLocation(id string) (Location, error) {
 	var refs int
 	if err := s.db.QueryRow(`SELECT (SELECT COUNT(*) FROM items WHERE location_id=?)+(SELECT COUNT(*) FROM locations WHERE parent_id=?)`, id, id).Scan(&refs); err != nil {
