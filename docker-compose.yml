@@ -1,8 +1,8 @@
 services:
   family-inventory:
     # 离线导入用本地标签；若改用 GHCR，注释掉本行并打开下方 ghcr 那行
-    image: family-inventory:1.0.3
-    # image: ghcr.io/svip111/family-inventory:1.0.3
+    image: family-inventory:1.0.4
+    # image: ghcr.io/svip111/family-inventory:1.0.4
     container_name: family-inventory
     restart: unless-stopped
     ports:

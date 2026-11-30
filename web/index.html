@@ -198,7 +198,11 @@
         <button class="close" data-close="tag-modal" type="button">×</button>
       </div>
       <div class="tag-body">
-        <p class="scan-hint">改名后会同步更新到所有使用该标签的物品；点击标签旁的「改名」即可修改名称。</p>
+        <div class="tm-add-row">
+          <input type="text" id="tag-new-input" class="tm-input" placeholder="输入新标签名称，例如 季节性" maxlength="50" />
+          <button type="button" id="tag-new-btn" class="btn primary small">新增标签</button>
+        </div>
+        <p class="scan-hint">新增后可立即在物品上使用；重命名会同步更新到所有使用该标签的物品；删除会从所有物品上移除该标签。</p>
         <ul id="tag-manage-list" class="tag-manage-list"></ul>
       </div>
       <div class="modal-foot">

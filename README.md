@@ -2,17 +2,17 @@
 
 一个自托管的家庭物品 / 位置台账工具：Go 静态后端 + 内嵌原生 HTML/JS 前端，单容器部署，数据以 SQLite 单文件数据库 + 图片文件持久化，适合家庭内网使用。
 
-**当前版本：v1.0.3**（用户菜单「关于」弹窗内查看版本号）。
+**当前版本：v1.0.4**（用户菜单「关于」弹窗内查看版本号）。
 
 ## 功能特性
 
 - **账号登录 / 首次注册**：首次打开注册管理员账号，之后登录使用；密码 bcrypt 哈希存储，数据接口需登录后访问。
 - **登录态持久化**：会话写入数据库（仅存令牌哈希）并以 HttpOnly Cookie 下发，容器重启、浏览器关闭都不会掉登录，有效期 30 天。
-- **层级位置树**：位置支持多级父子结构（如 `主卧 → 主卧衣柜 → 第一层`），按父位置筛选自动包含全部后代位置。位置可随时改名（`PUT /api/locations/{id}/rename`）：已存放在该位置（含全部子位置）的物品显示名、完整路径、搜索索引会一并更新，旧名立即失效、新名立即可筛。
+- **层级位置树**：位置支持多级父子结构（如 `主卧 → 主卧衣柜 → 第一层`），按父位置筛选自动包含全部后代位置。位置可随时重命名（`PUT /api/locations/{id}/rename`）：已存放在该位置（含全部子位置）的物品显示名、完整路径、搜索索引会一并更新，旧名立即失效、新名立即可筛。位置树每行只常驻「＋子位置」，布局图 / 二维码 / 重命名 / 删除收进「更多 ▾」菜单。
 - **物品台账**：名称、位置、数量、条码 / 编号、标签、备注、配图；网格 / 列表两种视图；关键字搜索命中名称、备注、位置完整路径、条码与标签。
 - **缩略图**：上传图片时自动生成最长边 480px 的 JPEG 缩略图，列表与位置树只加载缩略图，详情弹窗才加载原图，弱网 / 手机访问明显更快。
 - **物品详情**：点击卡片 / 行弹出详情窗，展示图片、位置路径、数量、条码、标签、备注与时间，可跳转编辑或查看二维码。
-- **标签管理**：在用户菜单中打开标签列表（含各标签件数），可直接改名；新名称会同步更新到所有使用该标签的物品，与既有标签同名时自动合并去重。新增 / 编辑物品时可点击既有标签快速选中，也可输入新标签。
+- **标签管理**：在用户菜单中打开标签列表（含各标签件数与「未使用」标记），支持新增、重命名、删除。新增的标签会保留在列表与录入表单的快捷选项里；重命名会同步更新到所有使用该标签的物品，与既有标签同名时自动合并去重；删除会从所有物品上摘掉该标签（物品本身不受影响）。新增 / 编辑物品时可点击既有标签快速选中，也可输入新标签。
 - **仪表盘**：独立汇总页面，含按位置、按标签两组环形饼图，以及各位置件数、物品数量 Top 10 两组横向柱状图；图例 / 柱条点击返回列表，仅按该维度筛选，同时清除另一维度条件与关键字搜索词（不与既有条件组合），再次点击同一项可取消该维度。
 - **批量导入**：上传 UTF-8 CSV（名称、位置、标签、条码、数量、备注），位置路径不存在时自动逐级创建；返回成功 / 失败明细。
 - **批量删除**：选择模式下勾选多个物品一次性删除。
@@ -70,10 +70,10 @@ INV_DATA=./data PORT=8080 ./inventory
 推送 `v*` 标签后 GitHub Actions 会自动构建 `linux/amd64` 与 `linux/arm64` 两套镜像：
 
 ```bash
-docker pull ghcr.io/svip111/family-inventory:1.0.3
+docker pull ghcr.io/svip111/family-inventory:1.0.4
 docker run -d --name family-inventory --restart unless-stopped \
   -p 8080:8080 -v /share/Container/family-inventory/data:/data \
-  ghcr.io/svip111/family-inventory:1.0.3
+  ghcr.io/svip111/family-inventory:1.0.4
 ```
 
 > 国内网络拉 `ghcr.io` 若缓慢，可在 NAS 上配置镜像加速，或改用下方离线镜像包导入。
@@ -81,13 +81,13 @@ docker run -d --name family-inventory --restart unless-stopped \
 ### 方式二：本地导入离线镜像包
 
 ```bash
-docker load -i family-inventory-1.0.3-amd64.tar
+docker load -i family-inventory-1.0.4-amd64.tar
 docker run -d \
   --name family-inventory \
   --restart unless-stopped \
   -p 8080:8080 \
   -v /share/Container/family-inventory/data:/data \
-  family-inventory:1.0.3
+  family-inventory:1.0.4
 ```
 
 或使用随附的 `docker-compose.yml`：
@@ -99,7 +99,7 @@ docker compose up -d
 ### 方式三：自行构建多架构镜像
 
 ```bash
-docker buildx build --platform linux/amd64,linux/arm64 -t family-inventory:1.0.3 --load .
+docker buildx build --platform linux/amd64,linux/arm64 -t family-inventory:1.0.4 --load .
 ```
 
 详细的 NAS 导入步骤、校验和与注意事项见 [`docs/部署说明.md`](docs/部署说明.md)。

@@ -34,7 +34,7 @@ import (
 var webFS embed.FS
 
 // Version 是系统版本号，打包镜像与页面展示均以此为准。
-const Version = "1.0.3"
+const Version = "1.0.4"
 
 const maxUploadBytes = 10 << 20 // 10 MB
 const thumbMaxSide = 480       // 缩略图最长边
@@ -274,6 +274,40 @@ func (s *server) renameTag(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tags": s.store.AllTags()})
+	}
+}
+
+// createTag 新增标签（可与物品尚未关联，方便先建后用）。
+func (s *server) createTag(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+		return
+	}
+	err := s.store.CreateTag(body.Name)
+	switch {
+	case errors.Is(err, ErrConflict):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "标签已存在"})
+	case err != nil:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tags": s.store.AllTags()})
+	}
+}
+
+// deleteTag 删除标签：从所有物品上移除该标签。
+func (s *server) deleteTag(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	items, err := s.store.DeleteTag(name)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "标签不存在"})
+	case err != nil:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "items": items, "tags": s.store.AllTags()})
 	}
 }
 
@@ -779,6 +813,8 @@ func main() {
 	mux.HandleFunc("GET /api/stats", s.stats)
 	mux.HandleFunc("GET /api/summary", s.summary)
 	mux.HandleFunc("PUT /api/tags/rename", s.renameTag)
+	mux.HandleFunc("POST /api/tags", s.createTag)
+	mux.HandleFunc("DELETE /api/tags/{name}", s.deleteTag)
 	mux.HandleFunc("GET /api/locations", s.listLocations)
 	mux.HandleFunc("POST /api/locations", s.createLocation)
 	mux.HandleFunc("PUT /api/locations/{id}/rename", s.renameLocation)

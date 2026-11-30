@@ -370,12 +370,17 @@ function renderNode(loc, depth) {
         <span class="loc-name">${esc(loc.name)}</span>
         <span class="loc-count">${count} 件</span>
         <span class="tree-actions">
-          <button type="button" class="btn ghost small" data-loc-image="${esc(loc.id)}" title="上传 / 更换布局图">🖼️ 布局图</button>
-          <button type="button" class="btn ghost small" data-qr-loc="${esc(loc.id)}" title="查看位置二维码">▦ 二维码</button>
-          <button type="button" class="btn ghost small" data-rename-loc="${esc(loc.id)}" title="修改位置名称（已存该位置的物品会同步更新）">✏️ 改名</button>
           <button type="button" class="btn ghost small" data-add-child="${esc(loc.id)}">＋子位置</button>
-          <button type="button" class="btn danger-ghost small" data-del-loc="${esc(loc.id)}"
-            ${blocked ? "disabled" : ""} title="${blocked ? "存在物品或子位置，无法删除" : "删除该位置"}">删除</button>
+          <span class="more-wrap">
+            <button type="button" class="btn ghost small" data-more="${esc(loc.id)}" aria-haspopup="true" aria-expanded="false">更多 ▾</button>
+            <div class="more-menu" data-more-menu="${esc(loc.id)}" hidden>
+              <button type="button" data-loc-image="${esc(loc.id)}">🖼️ 布局图</button>
+              <button type="button" data-qr-loc="${esc(loc.id)}">▦ 二维码</button>
+              <button type="button" data-rename-loc="${esc(loc.id)}">✏️ 重命名</button>
+              <button type="button" class="danger" data-del-loc="${esc(loc.id)}"
+                ${blocked ? "disabled" : ""} title="${blocked ? "存在物品或子位置，无法删除" : "删除该位置"}">🗑 删除</button>
+            </div>
+          </span>
         </span>
       </div>
       ${kidsHtml}
@@ -1078,7 +1083,32 @@ $("location-form").addEventListener("submit", async (e) => {
 });
 
 // 位置树：展开/收起、添加子位置、删除（事件委托）
+function closeMoreMenus(except) {
+  document.querySelectorAll("[data-more-menu]").forEach((menu) => {
+    if (menu !== except) {
+      menu.hidden = true;
+      const btn = menu.parentElement.querySelector("[data-more]");
+      if (btn) btn.setAttribute("aria-expanded", "false");
+    }
+  });
+}
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".more-wrap")) closeMoreMenus();
+});
+
 $("location-list").addEventListener("click", async (e) => {
+  const moreBtn = e.target.closest("[data-more]");
+  if (moreBtn) {
+    const menu = moreBtn.parentElement.querySelector("[data-more-menu]");
+    const willOpen = menu.hidden;
+    closeMoreMenus();
+    menu.hidden = !willOpen;
+    moreBtn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    return;
+  }
+  if (!e.target.closest(".more-wrap")) closeMoreMenus();
+  if (e.target.closest("[data-more-menu]")) closeMoreMenus();
+
   const toggleBtn = e.target.closest("[data-toggle]");
   if (toggleBtn) {
     const id = toggleBtn.dataset.toggle;
@@ -1092,13 +1122,13 @@ $("location-list").addEventListener("click", async (e) => {
   if (renameBtn) {
     const id = renameBtn.dataset.renameLoc;
     const loc = state.byId[id];
-    const input = prompt(`修改位置名称（当前：${loc ? loc.name : ""}）`, loc ? loc.name : "");
+    const input = prompt(`重命名位置（当前：${loc ? loc.name : ""}）`, loc ? loc.name : "");
     if (input === null) return;
     const name = input.trim();
     if (!name) { toast("位置名称不能为空", true); return; }
     try {
       const res = await api("PUT", `/api/locations/${id}/rename`, { name });
-      toast(`已改名为「${name}」${res && res.items ? `，同步更新 ${res.items} 件物品` : ""}`);
+      toast(`已重命名为「${name}」${res && res.items ? `，同步更新 ${res.items} 件物品` : ""}`);
       await refreshAll();
     } catch (err) {
       toast(err.message, true);
@@ -1190,24 +1220,73 @@ async function renderTagManager() {
   const list = $("tag-manage-list");
   try {
     summaryData = await api("GET", "/api/summary");
+    state.tags = await api("GET", "/api/tags");
   } catch (err) {
     toast(err.message, true);
     return;
   }
-  const byTag = (summaryData.byTag || []).filter((s) => s.name !== "无标签");
-  if (!byTag.length) {
-    list.innerHTML = `<li class="tm-empty">暂无标签，可在新增物品时填写。</li>`;
+  const counts = {};
+  (summaryData.byTag || []).forEach((seg) => { counts[seg.name.toLowerCase()] = seg.count; });
+  const names = (state.tags || []).filter((t) => t !== "无标签");
+  if (!names.length) {
+    list.innerHTML = `<li class="tm-empty">暂无标签，可在上方输入框新增，或在录入物品时填写。</li>`;
     return;
   }
-  list.innerHTML = byTag.map((seg) => `
-    <li class="tm-row" data-tag-row="${esc(seg.name)}">
-      <span class="tm-name">${esc(seg.name)}</span>
-      <span class="tm-count">${seg.count} 件</span>
-      <button type="button" class="btn ghost small" data-tm-rename="${esc(seg.name)}">改名</button>
-    </li>`).join("");
+  list.innerHTML = names.map((name) => {
+    const count = counts[name.toLowerCase()] || 0;
+    return `
+    <li class="tm-row" data-tag-row="${esc(name)}">
+      <span class="tm-name">${esc(name)}</span>
+      <span class="tm-count">${count ? count + " 件" : "未使用"}</span>
+      <span class="tm-actions">
+        <button type="button" class="btn ghost small" data-tm-rename="${esc(name)}">重命名</button>
+        <button type="button" class="btn danger-ghost small" data-tm-del="${esc(name)}">删除</button>
+      </span>
+    </li>`;
+  }).join("");
 }
 
-$("tag-manage-list").addEventListener("click", (e) => {
+async function addTagFromInput() {
+  const input = $("tag-new-input");
+  const name = input.value.trim();
+  if (!name) { toast("请输入标签名称", true); input.focus(); return; }
+  try {
+    const res = await api("POST", "/api/tags", { name });
+    state.tags = res.tags;
+    populateTagOptions();
+    renderTagPicker();
+    input.value = "";
+    toast(`已新增标签「${name}」`);
+    await renderTagManager();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+$("tag-new-btn").addEventListener("click", addTagFromInput);
+$("tag-new-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); addTagFromInput(); }
+});
+
+$("tag-manage-list").addEventListener("click", async (e) => {
+  const delBtn = e.target.closest("[data-tm-del]");
+  if (delBtn) {
+    const name = delBtn.dataset.tmDel;
+    if (!confirm(`删除标签「${name}」？该标签会从所有物品上移除，物品本身不受影响。`)) return;
+    try {
+      const res = await api("DELETE", `/api/tags/${encodeURIComponent(name)}`);
+      state.tags = res.tags;
+      populateTagOptions();
+      renderTagPicker();
+      toast(`已删除标签「${name}」${res && res.items ? `，涉及 ${res.items} 件物品` : ""}`);
+      await renderTagManager();
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, true);
+    }
+    return;
+  }
+
   const renameBtn = e.target.closest("[data-tm-rename]");
   if (!renameBtn) return;
   const oldName = renameBtn.dataset.tmRename;
@@ -1232,7 +1311,7 @@ $("tag-manage-list").addEventListener("click", (e) => {
       state.tags = res.tags;
       populateTagOptions();
       renderTagPicker();
-      toast("标签已改名");
+      toast("标签已重命名");
       await renderTagManager();
       await refreshAll();
     } catch (err) {

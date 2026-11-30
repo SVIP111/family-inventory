@@ -153,6 +153,11 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS tags (
+  name_key TEXT PRIMARY KEY,
+  name     TEXT NOT NULL
+);
 `
 
 func NewStore(dataDir string) (*Store, error) {
@@ -797,25 +802,38 @@ func (s *Store) ListItems(f ItemFilter) []Item {
 	return out
 }
 
-// AllTags 返回全部物品去重后的标签，按名称排序。
+// AllTags 返回全部标签：物品上实际使用的 + 标签管理里手动新增的（按名称排序、忽略大小写去重）。
 func (s *Store) AllTags() []string {
-	rows, err := s.db.Query(`SELECT tags FROM items`)
-	if err != nil {
-		return []string{}
-	}
-	defer rows.Close()
 	seen := map[string]string{}
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			continue
-		}
-		for _, t := range decodeTags(raw) {
-			key := strings.ToLower(t)
-			if _, ok := seen[key]; !ok {
-				seen[key] = t
+	rows, err := s.db.Query(`SELECT tags FROM items`)
+	if err == nil {
+		for rows.Next() {
+			var raw string
+			if err := rows.Scan(&raw); err != nil {
+				continue
+			}
+			for _, t := range decodeTags(raw) {
+				key := strings.ToLower(t)
+				if _, ok := seen[key]; !ok {
+					seen[key] = t
+				}
 			}
 		}
+		rows.Close()
+	}
+	rows2, err := s.db.Query(`SELECT name FROM tags`)
+	if err == nil {
+		for rows2.Next() {
+			var name string
+			if err := rows2.Scan(&name); err != nil {
+				continue
+			}
+			key := strings.ToLower(name)
+			if _, ok := seen[key]; !ok {
+				seen[key] = name
+			}
+		}
+		rows2.Close()
 	}
 	out := make([]string, 0, len(seen))
 	for _, v := range seen {
@@ -823,6 +841,106 @@ func (s *Store) AllTags() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// tagExists 判断标签是否已存在（物品上用到，或标签管理里新增过）。
+func (s *Store) tagExists(tx *sql.Tx, name string) (bool, error) {
+	key := "|" + strings.ToLower(name) + "|"
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM items WHERE instr(tags_key, ?) > 0`, key).Scan(&n); err != nil {
+		return false, err
+	}
+	if n > 0 {
+		return true, nil
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM tags WHERE name_key=?`, strings.ToLower(name)).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// CreateTag 新增一个暂无物品使用的标签，便于先建标签再录物品。
+func (s *Store) CreateTag(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("标签名称不能为空")
+	}
+	if len([]rune(name)) > 50 {
+		return fmt.Errorf("标签名称最长 50 个字符")
+	}
+	if strings.Contains(name, "|") {
+		return fmt.Errorf("标签名称不能包含竖线字符")
+	}
+	key := strings.ToLower(name)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	exists, err := s.tagExists(tx, name)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	if exists {
+		tx.Rollback()
+		return fmt.Errorf("%w: 标签已存在：%s", ErrConflict, name)
+	}
+	if _, err := tx.Exec(`INSERT INTO tags(name_key,name) VALUES(?,?)`, key, name); err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// rewriteTags 遍历全部物品，按 mutate 改写标签数组；返回被修改的物品数。
+func (s *Store) rewriteTags(mutate func(tags []string) ([]string, bool)) (int, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	rows, err := tx.Query(`SELECT id,name,description,location_id,location_name,quantity,barcode,tags,loc_path FROM items`)
+	if err != nil {
+		tx.Rollback()
+		return 0, err
+	}
+	type upd struct {
+		id, tags, key, search string
+	}
+	var todo []upd
+	changed := 0
+	for rows.Next() {
+		var id, name, desc, locID, locName, barcode, raw, locPath string
+		var qty int
+		if err := rows.Scan(&id, &name, &desc, &locID, &locName, &qty, &barcode, &raw, &locPath); err != nil {
+			rows.Close()
+			tx.Rollback()
+			return 0, err
+		}
+		out, ok := mutate(decodeTags(raw))
+		if !ok {
+			continue
+		}
+		it := Item{Name: name, Description: desc, LocationID: locID, LocationName: locName, Quantity: qty, Barcode: barcode, Tags: out}
+		todo = append(todo, upd{
+			id:     id,
+			tags:   encodeTags(out),
+			key:    tagsKey(out),
+			search: searchText(it, locPath),
+		})
+		changed++
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		tx.Rollback()
+		return 0, err
+	}
+	for _, u := range todo {
+		if _, err := tx.Exec(`UPDATE items SET tags=?, tags_key=?, search_text=? WHERE id=?`, u.tags, u.key, u.search, u.id); err != nil {
+			tx.Rollback()
+			return 0, err
+		}
+	}
+	return changed, tx.Commit()
 }
 
 // RenameTag 把所有物品上的旧标签改名为新标签；新标签与既有标签同名时自动合并去重。
@@ -839,36 +957,14 @@ func (s *Store) RenameTag(oldName, newName string) error {
 	if strings.EqualFold(oldName, newName) {
 		return nil
 	}
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	rows, err := tx.Query(`SELECT id,tags,search_text,loc_path FROM items WHERE instr(tags_key, ?) > 0`, "|"+strings.ToLower(oldName)+"|")
-	if err != nil {
-		tx.Rollback()
-		return err
-	}
-	type upd struct {
-		id     string
-		tags   string
-		key    string
-		search string
-	}
-	var todo []upd
-	for rows.Next() {
-		var id, raw, search, locPath string
-		if err := rows.Scan(&id, &raw, &search, &locPath); err != nil {
-			rows.Close()
-			tx.Rollback()
-			return err
-		}
-		tags := decodeTags(raw)
+	changed, err := s.rewriteTags(func(tags []string) ([]string, bool) {
+		hit := false
 		seen := map[string]bool{}
 		out := make([]string, 0, len(tags))
 		for _, t := range tags {
 			if strings.EqualFold(t, oldName) {
 				t = newName
+				hit = true
 			}
 			k := strings.ToLower(t)
 			if !seen[k] {
@@ -876,30 +972,77 @@ func (s *Store) RenameTag(oldName, newName string) error {
 				out = append(out, t)
 			}
 		}
-		blob, _ := json.Marshal(out)
-		todo = append(todo, upd{
-			id:     id,
-			tags:   string(blob),
-			key:    tagsKey(out),
-			search: strings.ToLower(strings.ReplaceAll(search, strings.ToLower(oldName), strings.ToLower(newName))),
-		})
+		return out, hit
+	})
+	if err != nil {
+		return err
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	// 标签注册表同步：旧条目改名（与新条目冲突时删旧）。
+	var registered int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM tags WHERE name_key=?`, strings.ToLower(oldName)).Scan(&registered); err != nil {
 		tx.Rollback()
 		return err
 	}
-	if len(todo) == 0 {
+	if _, err := tx.Exec(`DELETE FROM tags WHERE name_key=?`, strings.ToLower(newName)); err != nil {
 		tx.Rollback()
-		return ErrNotFound
+		return err
 	}
-	for _, u := range todo {
-		if _, err := tx.Exec(`UPDATE items SET tags=?, tags_key=?, search_text=? WHERE id=?`, u.tags, u.key, u.search, u.id); err != nil {
+	if _, err := tx.Exec(`UPDATE tags SET name=?, name_key=? WHERE name_key=?`,
+		newName, strings.ToLower(newName), strings.ToLower(oldName)); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if changed > 0 || registered > 0 {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO tags(name_key,name) VALUES(?,?)`, strings.ToLower(newName), newName); err != nil {
 			tx.Rollback()
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if changed == 0 && registered == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteTag 删除标签：从所有物品上移除该标签并刷新检索列，同时清理标签注册表。
+// 返回被影响的物品数；标签不存在时返回 ErrNotFound。
+func (s *Store) DeleteTag(name string) (int, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return 0, fmt.Errorf("标签名称不能为空")
+	}
+	changed, err := s.rewriteTags(func(tags []string) ([]string, bool) {
+		hit := false
+		out := make([]string, 0, len(tags))
+		for _, t := range tags {
+			if strings.EqualFold(t, name) {
+				hit = true
+				continue
+			}
+			out = append(out, t)
+		}
+		return out, hit
+	})
+	if err != nil {
+		return 0, err
+	}
+	res, err := s.db.Exec(`DELETE FROM tags WHERE name_key=?`, strings.ToLower(name))
+	if err != nil {
+		return 0, err
+	}
+	removed, _ := res.RowsAffected()
+	if changed == 0 && removed == 0 {
+		return 0, ErrNotFound
+	}
+	return changed, nil
 }
 
 // SummarySegment 是汇总饼图的一个分片：Count 为物品件数，Quantity 为数量合计。
