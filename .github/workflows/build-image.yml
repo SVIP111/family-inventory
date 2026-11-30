@@ -1,6 +1,6 @@
 name: 构建多架构镜像并推送 GHCR
 
-# 推一个 v 开头的 tag（例如 v1.0.2）即自动构建 amd64 / arm64 两套镜像，
+# 推一个 v 开头的 tag（例如 v1.0.3）即自动构建 amd64 / arm64 两套镜像，
 # NAS 端无需本地编译，直接 docker pull 即可。
 on:
   push:
